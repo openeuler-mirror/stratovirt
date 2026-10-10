@@ -57,17 +57,17 @@ pub const IRQ_BASE: i32 = 0;
 pub const IRQ_MAX: i32 = 159;
 
 pub struct SysBus {
-    pub base: BusBase,
+    base: BusBase,
     // Record the largest key used in the BTreemap of the busbase(children field).
     max_key: u64,
     #[cfg(target_arch = "x86_64")]
-    pub sys_io: Arc<AddressSpace>,
-    pub sys_mem: Arc<AddressSpace>,
-    pub free_irqs: (i32, i32),
-    pub min_free_irq: i32,
-    pub mmio_region: (u64, u64),
-    pub min_free_base: u64,
-    pub irq_manager: Option<Arc<dyn LineIrqManager>>,
+    sys_io: Arc<AddressSpace>,
+    sys_mem: Arc<AddressSpace>,
+    free_irqs: (i32, i32),
+    min_free_irq: i32,
+    mmio_region: (u64, u64),
+    min_free_base: u64,
+    irq_manager: Option<Arc<dyn LineIrqManager>>,
 }
 
 impl fmt::Debug for SysBus {
@@ -174,6 +174,49 @@ impl SysBus {
         // hot-plug times. So, `u64` is currently sufficient for using and don't consider overflow issues for now.
         self.max_key += 1;
         Ok(())
+    }
+
+    /// Allocate a base aligned to `region_size` (must be a non-zero power of two)
+    /// within the half-open range `[mmio_region.0, mmio_region.1)`.
+    pub fn allocate_region_base(&mut self, region_size: u64) -> Result<u64> {
+        if region_size == 0 || !region_size.is_power_of_two() {
+            bail!("MMIO region_size must be a non-zero power of two, got {region_size:#x}");
+        }
+
+        let mask = region_size - 1;
+        let base = self
+            .min_free_base
+            .checked_add(mask)
+            .context("MMIO base overflow")?
+            & !mask;
+
+        if base < self.mmio_region.0 {
+            bail!(
+                "MMIO aligned base {base:#x} below region start {:#x}",
+                self.mmio_region.0
+            );
+        }
+
+        let end = base
+            .checked_add(region_size)
+            .context("MMIO region overflow")?;
+        if end > self.mmio_region.1 {
+            bail!(
+                "MMIO space exhausted: requested [{base:#x}, {end:#x}) exceeds {:#x}",
+                self.mmio_region.1
+            );
+        }
+
+        self.min_free_base = end;
+        Ok(base)
+    }
+
+    pub fn sys_mem(&self) -> &Arc<AddressSpace> {
+        &self.sys_mem
+    }
+
+    pub fn set_irq_manager(&mut self, irq_manager: Option<Arc<dyn LineIrqManager>>) {
+        self.irq_manager = irq_manager;
     }
 }
 

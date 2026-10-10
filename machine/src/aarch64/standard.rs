@@ -546,7 +546,11 @@ impl MachineOps for StdMachine {
                 "Failed to create intx state: legacy irq manager is none."
             ));
         }
-        self.base.sysbus.lock().unwrap().irq_manager = line_irq_manager;
+        self.base
+            .sysbus
+            .lock()
+            .unwrap()
+            .set_irq_manager(line_irq_manager);
 
         Ok(())
     }

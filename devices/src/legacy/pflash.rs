@@ -745,7 +745,7 @@ impl Device for PFlash {
         let rom_region = Region::init_rom_device_region(host_mmap.clone(), region_ops, "PflashRom");
         dev.lock().unwrap().rom = Some(rom_region.clone());
         sysbus
-            .sys_mem
+            .sys_mem()
             .root()
             .add_subregion(rom_region, region_base)
             .with_context(|| "Failed to attach PFlash to system bus")?;
