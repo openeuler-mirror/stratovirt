@@ -166,6 +166,21 @@ impl SysBus {
         Ok(())
     }
 
+    /// Attach a device whose register window is composed of custom subregions.
+    pub fn attach_device_with_region<T: 'static + SysBusDevOps>(
+        &mut self,
+        dev: &Arc<Mutex<T>>,
+        region: Region,
+    ) -> Result<()> {
+        let base = dev.lock().unwrap().get_sys_resource().region_base;
+        self.sys_mem.root().add_subregion(region.clone(), base)?;
+        if let Err(e) = self.sysbus_attach_child(dev.clone()) {
+            self.sys_mem.root().delete_subregion(&region)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn sysbus_attach_child(&mut self, dev: Arc<Mutex<dyn Device>>) -> Result<()> {
         self.attach_child(self.max_key, dev.clone())?;
         // Note: Incrementally generate a number that has no substantive effect, and is only used for the
@@ -218,6 +233,16 @@ impl SysBus {
     pub fn set_irq_manager(&mut self, irq_manager: Option<Arc<dyn LineIrqManager>>) {
         self.irq_manager = irq_manager;
     }
+
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub(crate) fn set_min_free_base(&mut self, base: u64) {
+        self.min_free_base = base;
+    }
+
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub(crate) fn set_min_free_irq(&mut self, irq: i32) {
+        self.min_free_irq = irq;
+    }
 }
 
 impl Bus for SysBus {
@@ -260,6 +285,8 @@ pub enum SysBusDevType {
     Rtc,
     I8042,
     VirtioMmio,
+    #[cfg(all(feature = "usb_base", target_arch = "aarch64"))]
+    Xhci,
     #[cfg(target_arch = "aarch64")]
     PL011,
     FwCfg,
@@ -440,6 +467,8 @@ pub fn register_sysbusdevops_type<T: SysBusDevOps>() -> Result<()> {
 }
 
 pub fn devices_register_sysbusdevops_type() -> Result<()> {
+    #[cfg(all(feature = "usb_base", target_arch = "aarch64"))]
+    register_sysbusdevops_type::<crate::usb::xhci::xhci_mmio::XhciMmioDevice>()?;
     #[cfg(target_arch = "x86_64")]
     {
         register_sysbusdevops_type::<FwCfgIO>()?;

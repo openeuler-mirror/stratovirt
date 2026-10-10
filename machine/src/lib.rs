@@ -93,6 +93,8 @@ use devices::usb::usbhost::UsbHostConfig;
 use devices::usb::xhci::xhci_async::{send_async_xhci_cmd, XhciAsyncCmd};
 #[cfg(feature = "usb_base")]
 use devices::usb::xhci::xhci_controller::XhciController;
+#[cfg(all(feature = "usb_base", target_arch = "aarch64"))]
+use devices::usb::xhci::xhci_mmio::{XhciMmioConfig, XhciMmioDevice};
 #[cfg(feature = "usb_base")]
 use devices::usb::xhci::xhci_pci::{XhciPciConfig, XhciPciDevice};
 #[cfg(feature = "usb_base")]
@@ -2779,6 +2781,25 @@ pub trait MachineOps: MachineLifecycle {
         bail!("USB support is disabled")
     }
 
+    /// Add usb xhci mmio controller.
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg_args` - XHCI MMIO Configuration.
+    #[cfg(all(feature = "usb_base", target_arch = "aarch64"))]
+    fn add_usb_xhci_mmio(&mut self, cfg_args: &str) -> Result<()> {
+        if self.machine_base().xhci.is_some() {
+            bail!("Only one xHCI device is supported");
+        }
+
+        let config = XhciMmioConfig::try_parse_from(str_slip_to_clap(cfg_args, true, false))?;
+        let sysbus = self.machine_base().sysbus.clone();
+        let xhci_mmio_dev = XhciMmioDevice::new(&config, self.get_sys_mem(), &sysbus)?.realize()?;
+        self.machine_base_mut().xhci = Some(xhci_mmio_dev.lock().unwrap().controller().clone());
+
+        Ok(())
+    }
+
     /// Add scream sound based on ivshmem.
     ///
     /// # Arguments
@@ -3083,6 +3104,8 @@ pub trait MachineOps: MachineLifecycle {
                 ("vhost-user-fs-pci" | "vhost-user-fs-device", add_virtio_fs, vm_config, cfg_args),
                 ("nec-usb-xhci", add_usb_xhci, cfg_args),
                 ("usb-kbd" | "usb-storage" | "usb-uas" | "usb-tablet" | "usb-consumer" | "usb-camera" | "usb-host", add_usb_device,  vm_config, cfg_args);
+                #[cfg(all(feature = "usb_base", target_arch = "aarch64"))]
+                ("xhci-mmio", add_usb_xhci_mmio, cfg_args),
                 #[cfg(feature = "vhostuser_block")]
                 ("vhost-user-blk-device",add_vhost_user_blk_device, vm_config, cfg_args),
                 #[cfg(feature = "vhostuser_block")]

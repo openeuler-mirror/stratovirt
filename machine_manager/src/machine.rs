@@ -413,6 +413,8 @@ pub trait DeviceInterface {
             ("gpex-pcihost", "pcie-host-bridge"),
             #[cfg(feature = "usb_base")]
             ("nec-usb-xhci", "base-xhci"),
+            #[cfg(all(feature = "usb_base", target_arch = "aarch64"))]
+            ("xhci-mmio", "base-xhci"),
             #[cfg(feature = "usb_base")]
             ("usb-tablet", "usb-hid"),
             #[cfg(feature = "usb_base")]

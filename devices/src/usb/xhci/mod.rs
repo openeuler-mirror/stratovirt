@@ -13,6 +13,8 @@
 pub mod xhci_async;
 pub mod xhci_base_device;
 pub mod xhci_controller;
+#[cfg(target_arch = "aarch64")]
+pub mod xhci_mmio;
 pub mod xhci_pci;
 pub mod xhci_regs;
 pub mod xhci_trb;
