@@ -11,19 +11,16 @@
 // See the Mulan PSL v2 for more details.
 
 use std::collections::{HashMap, LinkedList};
-use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use byteorder::{ByteOrder, LittleEndian};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 
-use super::xhci_async::AsyncCmdHandler;
-use super::xhci_pci::XhciConfig;
+use super::xhci_base_device::XhciConfig;
 use super::xhci_regs::{
     XhciInterrupter, XhciInterrupterState, XhciOperReg, XhciOperRegState, XHCI_MAX_STREAMS_EXP,
 };
@@ -36,9 +33,10 @@ use super::xhci_trb::{
     TRB_TR_FRAMEID_SHIFT, TRB_TR_IDT, TRB_TR_IOC, TRB_TR_ISP, TRB_TR_LEN_MASK, TRB_TR_SIA,
     TRB_TYPE_SHIFT,
 };
+use super::{dma_read_u32, dma_read_u64, dma_write_u32};
 use crate::usb::{config::*, TransferOps};
 use crate::usb::{UsbDevice, UsbDeviceRequest, UsbEndpoint, UsbError, UsbPacket, UsbPacketStatus};
-use address_space::{AddressAttr, AddressSpace, GuestAddress};
+use address_space::{AddressSpace, GuestAddress};
 use machine_manager::event_loop::EventLoop;
 
 pub const INVALID_SLOT_ID: u32 = 0;
@@ -794,7 +792,7 @@ impl XhciSlot {
 
 /// USB port which can attached device.
 pub struct UsbPort {
-    pub xhci: Weak<Mutex<XhciDevice>>,
+    pub controller: Weak<Mutex<XhciController>>,
     /// Port Status and Control
     pub portsc: u32,
     /// Port ID
@@ -814,9 +812,9 @@ struct XhciPortState {
 }
 
 impl UsbPort {
-    pub fn new(xhci: &Weak<Mutex<XhciDevice>>, i: u8) -> Self {
+    pub fn new(controller: &Weak<Mutex<XhciController>>, i: u8) -> Self {
         Self {
-            xhci: xhci.clone(),
+            controller: controller.clone(),
             portsc: 0,
             port_id: i,
             speed_mask: 0,
@@ -1174,8 +1172,8 @@ pub struct XhciStreamCtx {
 
 impl DwordOrder for XhciStreamCtx {}
 
-/// Xhci controller device.
-pub struct XhciDevice {
+/// XHCI host controller: registers, ports, slots and interrupters.
+pub struct XhciController {
     pub numports_2: u8,
     pub numports_3: u8,
     pub oper: XhciOperReg,
@@ -1189,7 +1187,7 @@ pub struct XhciDevice {
     mfindex_start: Duration,
     mfwrap_timer_id: Option<u64>,
     packet_count: u32,
-    bme: Arc<AtomicBool>,
+    dma_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1208,11 +1206,75 @@ pub struct XhciDevState {
     bme: u8,
 }
 
-impl XhciDevice {
+impl XhciController {
+    pub fn attach_device(
+        controller: &Arc<Mutex<Self>>,
+        dev: &Arc<Mutex<dyn UsbDevice>>,
+    ) -> Result<()> {
+        let mut locked_controller = controller.lock().unwrap();
+        let usb_port = locked_controller
+            .assign_usb_port(dev)
+            .with_context(|| "No available USB port.")?;
+        locked_controller.port_update(&usb_port, false)?;
+        trace::usb_xhci_attach_device(
+            &usb_port.lock().unwrap().port_id,
+            &dev.lock().unwrap().device_id(),
+        );
+        let mut locked_dev = dev.lock().unwrap();
+        locked_dev.handle_attach()?;
+        locked_dev.set_controller(Arc::downgrade(controller));
+        Ok(())
+    }
+
+    pub fn detach_device(controller: &Arc<Mutex<Self>>, id: &str) -> Result<()> {
+        let port = {
+            let mut locked_controller = controller.lock().unwrap();
+
+            let usb_port = locked_controller
+                .find_usb_port_by_id(id)
+                .ok_or_else(|| anyhow!("Failed to detach device: id {} not found", id))?;
+
+            let slot_id = {
+                let locked_port = usb_port.lock().unwrap();
+                locked_port.slot_id
+            };
+
+            locked_controller.port_update(&usb_port, true)?;
+            locked_controller.detach_slot(slot_id)?;
+
+            usb_port
+        };
+
+        let dev = port
+            .lock()
+            .unwrap()
+            .dev
+            .as_ref()
+            .map(Clone::clone)
+            .with_context(|| "no device attached to port")?;
+
+        let dev_id = {
+            let mut locked_dev = dev.lock().unwrap();
+            locked_dev.usb_device_base_mut().unplugged = true;
+            locked_dev.unrealize()?;
+            locked_dev.device_id().to_string()
+        };
+
+        let mut locked_controller = controller.lock().unwrap();
+
+        let mut locked_port = port.lock().unwrap();
+
+        trace::usb_xhci_detach_device(&locked_port.port_id, &dev_id);
+
+        locked_controller.discharge_usb_port(&mut locked_port);
+
+        Ok(())
+    }
+
     pub fn new(
         mem_space: &Arc<AddressSpace>,
         config: &XhciConfig,
-        bme: &Arc<AtomicBool>,
+        dma_enabled: &Arc<AtomicBool>,
     ) -> Arc<Mutex<Self>> {
         let mut p2 = XHCI_DEFAULT_PORT;
         let mut p3 = XHCI_DEFAULT_PORT;
@@ -1251,11 +1313,7 @@ impl XhciDevice {
             config.streams.unwrap_or(true)
         };
 
-        if let Err(e) = AsyncCmdHandler::init() {
-            panic!("failed to create async, {:?}", e);
-        };
-
-        let xhci = XhciDevice {
+        let controller = XhciController {
             packet_count: 0,
             oper,
             usb_ports: Vec::new(),
@@ -1268,35 +1326,44 @@ impl XhciDevice {
             enable_streams: streams,
             mfindex_start: EventLoop::get_ctx(None).unwrap().get_virtual_clock(),
             mfwrap_timer_id: None,
-            bme: bme.clone(),
+            dma_enabled: dma_enabled.clone(),
         };
-        let xhci = Arc::new(Mutex::new(xhci));
-        let clone_xhci = xhci.clone();
-        let mut locked_xhci = clone_xhci.lock().unwrap();
-        locked_xhci.oper.set_usb_status(USB_STS_HCH);
-        for i in 0..locked_xhci.numports_2 {
+        let controller = Arc::new(Mutex::new(controller));
+        let cloned_controller = controller.clone();
+        let mut locked_controller = cloned_controller.lock().unwrap();
+        locked_controller.oper.set_usb_status(USB_STS_HCH);
+        for i in 0..locked_controller.numports_2 {
             let usb_port = Arc::new(Mutex::new(UsbPort::new(
-                &Arc::downgrade(&clone_xhci),
+                &Arc::downgrade(&cloned_controller),
                 i + 1,
             )));
-            locked_xhci.usb_ports.push(usb_port.clone());
+            locked_controller.usb_ports.push(usb_port.clone());
             let mut locked_port = usb_port.lock().unwrap();
             locked_port.speed_mask = USB_SPEED_MASK_LOW | USB_SPEED_MASK_HIGH | USB_SPEED_MASK_FULL;
         }
-        for i in 0..locked_xhci.numports_3 {
-            let idx = i + locked_xhci.numports_2 + 1;
-            let usb_port = Arc::new(Mutex::new(UsbPort::new(&Arc::downgrade(&clone_xhci), idx)));
-            locked_xhci.usb_ports.push(usb_port.clone());
+        for i in 0..locked_controller.numports_3 {
+            let idx = i + locked_controller.numports_2 + 1;
+            let usb_port = Arc::new(Mutex::new(UsbPort::new(
+                &Arc::downgrade(&cloned_controller),
+                idx,
+            )));
+            locked_controller.usb_ports.push(usb_port.clone());
             let mut locked_port = usb_port.lock().unwrap();
             locked_port.speed_mask = USB_SPEED_MASK_SUPER;
         }
-        xhci
+        controller
     }
 
     pub fn set_interrupt_ops(&mut self, cb: Arc<dyn Fn(u32, u8) -> bool + Send + Sync>) {
         for intr in &self.intrs {
             intr.lock().unwrap().set_interrupter(cb.clone());
         }
+    }
+
+    /// Update the interrupt line from the pending state of interrupter 0. A level-triggered
+    /// interrupt line needs this after a snapshot restore, which does not restore the line.
+    pub fn update_intr(&self) {
+        self.intrs[0].lock().unwrap().update_intr();
     }
 
     pub fn run(&mut self) {
@@ -1315,18 +1382,18 @@ impl XhciDevice {
         if self.oper.get_usb_cmd() & bits == bits {
             let mfindex = self.mfindex() & (MFINDEX_WRAP_NUM - 1);
             let left = MFINDEX_WRAP_NUM - mfindex;
-            let weak_xhci = self.usb_ports[0].lock().unwrap().xhci.clone();
+            let weak_controller = self.usb_ports[0].lock().unwrap().controller.clone();
 
             let xhci_mfwrap_timer = Box::new(move || {
-                let xhci = weak_xhci.upgrade().unwrap();
-                let mut locked_xhci = xhci.lock().unwrap();
+                let controller = weak_controller.upgrade().unwrap();
+                let mut locked_controller = controller.lock().unwrap();
 
                 let evt = XhciEvent::new(TRBType::ErMfindexWrap, TRBCCode::Success);
-                if let Err(e) = locked_xhci.intrs[0].lock().unwrap().send_event(&evt) {
+                if let Err(e) = locked_controller.intrs[0].lock().unwrap().send_event(&evt) {
                     error!("Failed to send event: {:?}", e);
                 }
 
-                locked_xhci.mfwrap_update();
+                locked_controller.mfwrap_update();
             });
             self.mfwrap_timer_id = Some(EventLoop::get_ctx(None).unwrap().timer_add(
                 xhci_mfwrap_timer,
@@ -1390,7 +1457,7 @@ impl XhciDevice {
         if !self.running() {
             return Ok(());
         }
-        self.check_bme_valid().inspect_err(|_e| {
+        self.check_dma_enabled().inspect_err(|_e| {
             self.host_controller_error();
         })?;
 
@@ -1470,7 +1537,7 @@ impl XhciDevice {
     /// Control plane
     pub fn handle_command(&mut self) -> Result<()> {
         // The caller will set HCE if handle_command() returns error.
-        self.check_bme_valid()?;
+        self.check_dma_enabled()?;
 
         self.oper.start_cmd_ring();
         let mut slot_id: u32 = 0;
@@ -2306,7 +2373,7 @@ impl XhciDevice {
             return Ok(());
         }
 
-        self.check_bme_valid().inspect_err(|_e| {
+        self.check_dma_enabled().inspect_err(|_e| {
             self.host_controller_error();
         })?;
 
@@ -2570,13 +2637,13 @@ impl XhciDevice {
     fn check_iso_kick(&mut self, xfer: &mut XhciTransfer, mfindex: u64) {
         let epctx = &mut self.slots[(xfer.slotid - 1) as usize].endpoints[(xfer.epid - 1) as usize];
         if xfer.mfindex_kick > mfindex {
-            let weak_xhci = self.usb_ports[0].lock().unwrap().xhci.clone();
+            let weak_controller = self.usb_ports[0].lock().unwrap().controller.clone();
             let slotid = xfer.slotid;
             let epid = xfer.epid;
             let xhci_ep_kick_timer = Box::new(move || {
-                let xhci = weak_xhci.upgrade().unwrap();
-                let mut locked_xhci = xhci.lock().unwrap();
-                let epctx = match locked_xhci.get_endpoint_ctx(slotid, epid) {
+                let controller = weak_controller.upgrade().unwrap();
+                let mut locked_controller = controller.lock().unwrap();
+                let epctx = match locked_controller.get_endpoint_ctx(slotid, epid) {
                     Ok(epctx) => epctx,
                     Err(e) => {
                         error!("Kick endpoint error: {:?}", e);
@@ -2587,7 +2654,7 @@ impl XhciDevice {
                 if ep_state == EP_STOPPED || ep_state == EP_ERROR {
                     return;
                 }
-                if let Err(e) = locked_xhci.kick_endpoint(slotid, epid, 0) {
+                if let Err(e) = locked_controller.kick_endpoint(slotid, epid, 0) {
                     error!("Failed to kick endpoint: {:?}", e);
                 }
             });
@@ -2854,7 +2921,7 @@ impl XhciDevice {
             return Ok(());
         }
 
-        self.check_bme_valid().inspect_err(|_e| {
+        self.check_dma_enabled().inspect_err(|_e| {
             self.host_controller_error();
         })?;
 
@@ -2923,9 +2990,9 @@ impl XhciDevice {
         None
     }
 
-    fn check_bme_valid(&self) -> Result<()> {
-        if !self.bme.load(Ordering::SeqCst) {
-            bail!("BME is cleared.")
+    fn check_dma_enabled(&self) -> Result<()> {
+        if !self.dma_enabled.load(Ordering::SeqCst) {
+            bail!("XHCI DMA is disabled.")
         }
         Ok(())
     }
@@ -2965,7 +3032,7 @@ impl XhciDevice {
             mfindex_secs: self.mfindex_start.as_secs(),
             mfindex_nanos: self.mfindex_start.subsec_nanos(),
             mfwrap_timer_id: self.mfwrap_timer_id.unwrap_or(u64::MAX),
-            bme: self.bme.load(Ordering::SeqCst).into(),
+            bme: self.dma_enabled.load(Ordering::SeqCst).into(),
         }
     }
 
@@ -2979,7 +3046,7 @@ impl XhciDevice {
         if state.mfwrap_timer_id != u64::MAX {
             self.mfwrap_update();
         }
-        self.bme.store(state.bme != 0, Ordering::SeqCst);
+        self.dma_enabled.store(state.bme != 0, Ordering::SeqCst);
 
         for (i, port) in self.usb_ports.iter().enumerate() {
             if i < XHCI_MAX_PORT as usize {
@@ -3055,78 +3122,6 @@ fn usb_packet_status_to_trb_code(status: UsbPacketStatus) -> Result<TRBCCode> {
         }
     };
     Ok(code)
-}
-
-// DMA read/write helpers.
-pub fn dma_read_bytes(
-    addr_space: &Arc<AddressSpace>,
-    addr: GuestAddress,
-    mut buf: &mut [u8],
-) -> Result<()> {
-    let len = buf.len() as u64;
-    addr_space
-        .read(&mut buf, addr, len, AddressAttr::Ram)
-        .with_context(|| {
-            format!(
-                "Failed to read dma memory at gpa=0x{:x} len=0x{:x}",
-                addr.0, len
-            )
-        })?;
-    Ok(())
-}
-
-pub fn dma_write_bytes(
-    addr_space: &Arc<AddressSpace>,
-    addr: GuestAddress,
-    buf: &[u8],
-) -> Result<()> {
-    addr_space
-        .write_bytes(buf, addr, AddressAttr::Ram)
-        .with_context(|| {
-            format!(
-                "Failed to write dma memory at gpa=0x{:x} len=0x{:x}",
-                addr.0,
-                buf.len()
-            )
-        })?;
-    Ok(())
-}
-
-fn dma_read_u64(addr_space: &Arc<AddressSpace>, addr: GuestAddress, data: &mut u64) -> Result<()> {
-    let mut tmp = [0_u8; 8];
-    dma_read_bytes(addr_space, addr, &mut tmp)?;
-    *data = LittleEndian::read_u64(&tmp);
-    Ok(())
-}
-
-pub fn dma_read_u32(
-    addr_space: &Arc<AddressSpace>,
-    addr: GuestAddress,
-    buf: &mut [u32],
-) -> Result<()> {
-    let vec_len = std::mem::size_of_val(buf);
-    let mut vec = vec![0_u8; vec_len];
-    let tmp = vec.as_mut_slice();
-    dma_read_bytes(addr_space, addr, tmp)?;
-    for i in 0..buf.len() {
-        buf[i] = LittleEndian::read_u32(&tmp[(size_of::<u32>() * i)..]);
-    }
-    Ok(())
-}
-
-pub fn dma_write_u32(
-    addr_space: &Arc<AddressSpace>,
-    addr: GuestAddress,
-    buf: &[u32],
-) -> Result<()> {
-    let vec_len = std::mem::size_of_val(buf);
-    let mut vec = vec![0_u8; vec_len];
-    let tmp = vec.as_mut_slice();
-    for i in 0..buf.len() {
-        LittleEndian::write_u32(&mut tmp[(size_of::<u32>() * i)..], buf[i]);
-    }
-    dma_write_bytes(addr_space, addr, tmp)?;
-    Ok(())
 }
 
 fn addr64_from_u32(low: u32, high: u32) -> u64 {

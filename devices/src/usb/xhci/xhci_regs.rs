@@ -19,9 +19,9 @@ use log::{debug, error};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::dma_write_bytes;
 use super::xhci_async::{send_async_xhci_cmd, XhciAsyncCmd};
-use super::xhci_controller::dma_write_bytes;
-use super::xhci_controller::{UsbPort, XhciDevice, XhciEvent};
+use super::xhci_controller::{UsbPort, XhciController, XhciEvent};
 use super::xhci_ring::XhciTRB;
 use super::xhci_trb::{TRBCCode, TRBType, TRB_C, TRB_SIZE};
 use crate::usb::{config::*, UsbError};
@@ -282,6 +282,9 @@ impl XhciInterrupter {
     }
 
     pub fn reset(&mut self) {
+        if let Some(cb) = &self.interrupt_cb {
+            cb(self.id, 0);
+        }
         self.iman = 0;
         self.imod = 0;
         self.erstsz = 0;
@@ -351,7 +354,7 @@ impl XhciInterrupter {
         }
     }
 
-    fn update_intr(&mut self) {
+    pub(crate) fn update_intr(&mut self) {
         if self.id == 0 {
             let mut level = 0;
             if self.iman & IMAN_IP == IMAN_IP
@@ -442,12 +445,12 @@ impl XhciInterrupter {
 }
 
 /// Build capability region ops.
-pub fn build_cap_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
-    let xhci_dev = xhci_dev.clone();
+pub fn build_cap_ops(controller: &Arc<Mutex<XhciController>>) -> RegionOps {
+    let cloned_controller = controller.clone();
     let cap_read = move |data: &mut [u8], addr: GuestAddress, offset: u64| -> bool {
-        let locked_dev = xhci_dev.lock().unwrap();
-        let max_ports = locked_dev.numports_2 + locked_dev.numports_3;
-        let max_intrs = locked_dev.intrs.len() as u32;
+        let locked_controller = cloned_controller.lock().unwrap();
+        let max_ports = locked_controller.numports_2 + locked_controller.numports_3;
+        let max_intrs = locked_controller.intrs.len() as u32;
         let value = match offset {
             XHCI_CAP_REG_CAPLENGTH => {
                 let hci_version_offset = XHCI_CAP_REG_HCIVERSION * 8;
@@ -456,7 +459,7 @@ pub fn build_cap_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
             XHCI_CAP_REG_HCSPARAMS1 => {
                 (u32::from(max_ports) << CAP_HCSP_NP_SHIFT)
                     | (max_intrs << CAP_HCSP_NI_SHIFT)
-                    | ((locked_dev.slots.len() as u32) << CAP_HCSP_NDS_SHIFT)
+                    | ((locked_controller.slots.len() as u32) << CAP_HCSP_NDS_SHIFT)
             }
             XHCI_CAP_REG_HCSPARAMS2 => {
                 // IST
@@ -464,7 +467,7 @@ pub fn build_cap_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
             }
             XHCI_CAP_REG_HCSPARAMS3 => 0x0,
             XHCI_CAP_REG_HCCPARAMS1 => {
-                let cap_streams = if locked_dev.enable_streams {
+                let cap_streams = if locked_controller.enable_streams {
                     XHCI_MAX_STREAMS_EXP << CAP_HCCP_MPSAS_SHIFT
                 } else {
                     0
@@ -482,7 +485,7 @@ pub fn build_cap_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
                     | u32::from(CAP_EXT_CAP_ID_SUPPORT_PROTOCOL)
             }
             0x24 => CAP_EXT_USB_NAME_STRING,
-            0x28 => (u32::from(locked_dev.numports_2) << 8) | 1,
+            0x28 => (u32::from(locked_controller.numports_2) << 8) | 1,
             0x2c => 0x0,
             // Extended capabilities (USB 3.0)
             0x30 => {
@@ -490,10 +493,13 @@ pub fn build_cap_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
                     | u32::from(CAP_EXT_CAP_ID_SUPPORT_PROTOCOL)
             }
             0x34 => CAP_EXT_USB_NAME_STRING,
-            0x38 => (u32::from(locked_dev.numports_3) << 8) | u32::from(locked_dev.numports_2 + 1),
+            0x38 => {
+                (u32::from(locked_controller.numports_3) << 8)
+                    | u32::from(locked_controller.numports_2 + 1)
+            }
             0x3c => 0x0,
             _ => {
-                error!("Failed to read xhci cap: not implemented");
+                error!("Failed to read controller cap: not implemented");
                 0
             }
         };
@@ -516,28 +522,28 @@ pub fn build_cap_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
 }
 
 /// Build operational region ops.
-pub fn build_oper_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
-    let xhci = xhci_dev.clone();
+pub fn build_oper_ops(controller: &Arc<Mutex<XhciController>>) -> RegionOps {
+    let cloned_controller = controller.clone();
     let oper_read = move |data: &mut [u8], addr: GuestAddress, offset: u64| -> bool {
-        let locked_xhci = xhci.lock().unwrap();
+        let locked_controller = cloned_controller.lock().unwrap();
         let value = match offset {
-            XHCI_OPER_REG_USBCMD => locked_xhci.oper.get_usb_cmd(),
-            XHCI_OPER_REG_USBSTS => locked_xhci.oper.get_usb_status(),
+            XHCI_OPER_REG_USBCMD => locked_controller.oper.get_usb_cmd(),
+            XHCI_OPER_REG_USBSTS => locked_controller.oper.get_usb_status(),
             XHCI_OPER_REG_PAGESIZE => XHCI_OPER_PAGESIZE,
-            XHCI_OPER_REG_DNCTRL => locked_xhci.oper.dev_notify_ctrl,
+            XHCI_OPER_REG_DNCTRL => locked_controller.oper.dev_notify_ctrl,
             XHCI_OPER_REG_CMD_RING_CTRL_LO => {
                 // 5.4.5 Command Ring Control Register
                 // Table 5-24 shows read RCS CS CA always returns 0.
-                read_u32(locked_xhci.oper.cmd_ring_ctrl, 0) & CMD_RING_CTRL_CRR
+                read_u32(locked_controller.oper.cmd_ring_ctrl, 0) & CMD_RING_CTRL_CRR
             }
             XHCI_OPER_REG_CMD_RING_CTRL_HI => {
                 // 5.4.5 Command Ring Control Register
                 // Table 5-24 shows read CRP always returns 0.
                 0
             }
-            XHCI_OPER_REG_DCBAAP_LO => read_u32(locked_xhci.oper.dcbaap.raw_value(), 0),
-            XHCI_OPER_REG_DCBAAP_HI => read_u32(locked_xhci.oper.dcbaap.raw_value(), 1),
-            XHCI_OPER_REG_CONFIG => locked_xhci.oper.config,
+            XHCI_OPER_REG_DCBAAP_LO => read_u32(locked_controller.oper.dcbaap.raw_value(), 0),
+            XHCI_OPER_REG_DCBAAP_HI => read_u32(locked_controller.oper.dcbaap.raw_value(), 1),
+            XHCI_OPER_REG_CONFIG => locked_controller.oper.config,
             _ => {
                 error!(
                     "Invalid offset {:x} for reading operational registers.",
@@ -550,81 +556,90 @@ pub fn build_oper_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
         write_data_u32(data, value)
     };
 
-    let xhci = xhci_dev.clone();
+    let cloned_controller = controller.clone();
     let oper_write = move |data: &[u8], addr: GuestAddress, offset: u64| -> bool {
         let mut value = 0;
         if !read_data_u32(data, &mut value) {
             return false;
         }
-        let mut locked_xhci = xhci.lock().unwrap();
+        let mut locked_controller = cloned_controller.lock().unwrap();
         match offset {
             XHCI_OPER_REG_USBCMD => {
                 if (value & USB_CMD_RUN) == USB_CMD_RUN
-                    && (locked_xhci.oper.get_usb_cmd() & USB_CMD_RUN) != USB_CMD_RUN
+                    && (locked_controller.oper.get_usb_cmd() & USB_CMD_RUN) != USB_CMD_RUN
                 {
-                    locked_xhci.run();
+                    locked_controller.run();
                 } else if (value & USB_CMD_RUN) != USB_CMD_RUN
-                    && (locked_xhci.oper.get_usb_cmd() & USB_CMD_RUN) == USB_CMD_RUN
+                    && (locked_controller.oper.get_usb_cmd() & USB_CMD_RUN) == USB_CMD_RUN
                 {
-                    locked_xhci.stop();
+                    locked_controller.stop();
                 }
                 if value & USB_CMD_CSS == USB_CMD_CSS {
-                    locked_xhci.oper.unset_usb_status_flag(USB_STS_SRE);
+                    locked_controller.oper.unset_usb_status_flag(USB_STS_SRE);
                 }
                 // When the restore command is issued, an error is reported and then
                 // guest OS performs a complete initialization.
                 if value & USB_CMD_CRS == USB_CMD_CRS {
-                    locked_xhci.oper.set_usb_status_flag(USB_STS_SRE);
+                    locked_controller.oper.set_usb_status_flag(USB_STS_SRE);
                 }
-                locked_xhci.oper.set_usb_cmd(value & 0xc0f);
-                locked_xhci.mfwrap_update();
+                locked_controller.oper.set_usb_cmd(value & 0xc0f);
+                locked_controller.mfwrap_update();
                 if value & USB_CMD_HCRST == USB_CMD_HCRST {
-                    locked_xhci.reset();
+                    locked_controller.reset();
                 }
-                locked_xhci.intrs[0].lock().unwrap().update_intr();
+                locked_controller.intrs[0].lock().unwrap().update_intr();
             }
             XHCI_OPER_REG_USBSTS => {
                 // Write 1 to clear.
-                locked_xhci.oper.unset_usb_status_flag(
+                locked_controller.oper.unset_usb_status_flag(
                     value & (USB_STS_HSE | USB_STS_EINT | USB_STS_PCD | USB_STS_SRE),
                 );
-                locked_xhci.intrs[0].lock().unwrap().update_intr();
+                locked_controller.intrs[0].lock().unwrap().update_intr();
             }
-            XHCI_OPER_REG_DNCTRL => locked_xhci.oper.dev_notify_ctrl = value & XHCI_OPER_NE_MASK,
+            XHCI_OPER_REG_DNCTRL => {
+                locked_controller.oper.dev_notify_ctrl = value & XHCI_OPER_NE_MASK
+            }
             XHCI_OPER_REG_CMD_RING_CTRL_LO => {
-                let mut crc_lo = read_u32(locked_xhci.oper.cmd_ring_ctrl, 0);
+                let mut crc_lo = read_u32(locked_controller.oper.cmd_ring_ctrl, 0);
                 crc_lo = (value & XHCI_CRCR_CTRL_LO_MASK) | (crc_lo & CMD_RING_CTRL_CRR);
-                locked_xhci.oper.cmd_ring_ctrl =
-                    write_u64_low(locked_xhci.oper.cmd_ring_ctrl, crc_lo);
+                locked_controller.oper.cmd_ring_ctrl =
+                    write_u64_low(locked_controller.oper.cmd_ring_ctrl, crc_lo);
             }
             XHCI_OPER_REG_CMD_RING_CTRL_HI => {
                 let crc_hi = u64::from(value) << 32;
-                let mut crc_lo = read_u32(locked_xhci.oper.cmd_ring_ctrl, 0);
+                let mut crc_lo = read_u32(locked_controller.oper.cmd_ring_ctrl, 0);
                 if crc_lo & (CMD_RING_CTRL_CA | CMD_RING_CTRL_CS) != 0
                     && (crc_lo & CMD_RING_CTRL_CRR) == CMD_RING_CTRL_CRR
                 {
                     let event =
                         XhciEvent::new(TRBType::ErCommandComplete, TRBCCode::CommandRingStopped);
                     crc_lo &= !CMD_RING_CTRL_CRR;
-                    if let Err(e) = locked_xhci.intrs[0].lock().unwrap().send_event(&event) {
+                    if let Err(e) = locked_controller.intrs[0]
+                        .lock()
+                        .unwrap()
+                        .send_event(&event)
+                    {
                         error!("Failed to send event: {:?}", e);
                     }
                 } else {
                     let addr = (crc_hi | u64::from(crc_lo)) & XHCI_CRCR_CRP_MASK;
-                    locked_xhci.cmd_ring.init(addr);
+                    locked_controller.cmd_ring.init(addr);
                 }
                 crc_lo &= !(CMD_RING_CTRL_CA | CMD_RING_CTRL_CS);
-                locked_xhci.oper.cmd_ring_ctrl = write_u64_low(crc_hi, crc_lo);
+                locked_controller.oper.cmd_ring_ctrl = write_u64_low(crc_hi, crc_lo);
             }
             XHCI_OPER_REG_DCBAAP_LO => {
-                let dcbaap = write_u64_low(locked_xhci.oper.dcbaap.raw_value(), value & 0xffffffc0);
-                locked_xhci.oper.dcbaap = GuestAddress(dcbaap);
+                let dcbaap = write_u64_low(
+                    locked_controller.oper.dcbaap.raw_value(),
+                    value & 0xffffffc0,
+                );
+                locked_controller.oper.dcbaap = GuestAddress(dcbaap);
             }
             XHCI_OPER_REG_DCBAAP_HI => {
-                let dcbaap = write_u64_high(locked_xhci.oper.dcbaap.raw_value(), value);
-                locked_xhci.oper.dcbaap = GuestAddress(dcbaap);
+                let dcbaap = write_u64_high(locked_controller.oper.dcbaap.raw_value(), value);
+                locked_controller.oper.dcbaap = GuestAddress(dcbaap);
             }
-            XHCI_OPER_REG_CONFIG => locked_xhci.oper.config = value & 0xff,
+            XHCI_OPER_REG_CONFIG => locked_controller.oper.config = value & 0xff,
             _ => {
                 error!(
                     "Invalid offset {:x} for writing operational registers.",
@@ -644,24 +659,24 @@ pub fn build_oper_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
 }
 
 /// Build runtime region ops.
-pub fn build_runtime_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
-    let xhci = xhci_dev.clone();
+pub fn build_runtime_ops(controller: &Arc<Mutex<XhciController>>) -> RegionOps {
+    let cloned_controller = controller.clone();
     let runtime_read = move |data: &mut [u8], addr: GuestAddress, offset: u64| -> bool {
         let mut value = 0;
         if offset < 0x20 {
             if offset == 0x0 {
-                value = (xhci.lock().unwrap().mfindex() & 0x3fff) as u32;
+                value = (cloned_controller.lock().unwrap().mfindex() & 0x3fff) as u32;
             } else {
                 error!("Failed to read runtime registers, offset is {:x}", offset);
             }
         } else {
             let idx = ((offset - XHCI_INTR_REG_SIZE) >> XHCI_INTR_REG_SHIFT) as usize;
-            let xhci = xhci.lock().unwrap();
-            if idx >= xhci.intrs.len() {
+            let locked_controller = cloned_controller.lock().unwrap();
+            if idx >= locked_controller.intrs.len() {
                 error!("Invalid interrupter index: {} idx {}", offset, idx);
                 return false;
             }
-            let locked_intr = xhci.intrs[idx].lock().unwrap();
+            let locked_intr = locked_controller.intrs[idx].lock().unwrap();
             value = match offset & 0x1f {
                 XHCI_INTR_REG_IMAN => locked_intr.iman,
                 XHCI_INTR_REG_IMOD => locked_intr.imod,
@@ -683,7 +698,7 @@ pub fn build_runtime_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
         write_data_u32(data, value)
     };
 
-    let xhci = xhci_dev.clone();
+    let cloned_controller = controller.clone();
     let runtime_write = move |data: &[u8], addr: GuestAddress, offset: u64| -> bool {
         let mut value = 0;
         if !read_data_u32(data, &mut value) {
@@ -693,13 +708,13 @@ pub fn build_runtime_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
             error!("Runtime write not implemented: offset {}", offset);
             return false;
         }
-        let mut xhci = xhci.lock().unwrap();
+        let mut locked_controller = cloned_controller.lock().unwrap();
         let idx = ((offset - XHCI_INTR_REG_SIZE) >> XHCI_INTR_REG_SHIFT) as u32;
-        if idx >= xhci.intrs.len() as u32 {
+        if idx >= locked_controller.intrs.len() as u32 {
             error!("Invalid interrupter index: {} idx {}", offset, idx);
             return false;
         }
-        let mut locked_intr = xhci.intrs[idx as usize].lock().unwrap();
+        let mut locked_intr = locked_controller.intrs[idx as usize].lock().unwrap();
         match offset & 0x1f {
             XHCI_INTR_REG_IMAN => {
                 if value & IMAN_IP == IMAN_IP {
@@ -719,7 +734,7 @@ pub fn build_runtime_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
                 let erstba = GuestAddress(write_u64_high(locked_intr.erstba.raw_value(), value));
                 locked_intr.erstba = erstba;
                 drop(locked_intr);
-                if let Err(e) = xhci.reset_event_ring(idx) {
+                if let Err(e) = locked_controller.reset_event_ring(idx) {
                     error!("Failed to reset event ring: {:?}", e);
                 }
             }
@@ -754,7 +769,10 @@ pub fn build_runtime_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
                             != u64::from(locked_intr.er_ep_idx)
                     {
                         drop(locked_intr);
-                        xhci.intrs[idx as usize].lock().unwrap().send_intr();
+                        locked_controller.intrs[idx as usize]
+                            .lock()
+                            .unwrap()
+                            .send_intr();
                     }
                 }
             }
@@ -791,7 +809,7 @@ enum DoorbellError {
     KickEndpointFailed(String),
 }
 
-impl XhciDevice {
+impl XhciController {
     fn handle_doorbell_write(&mut self, val: u32, slot_id: u32) -> Result<(), DoorbellError> {
         if !self.running() {
             return Err(DoorbellError::XhciNotRunning);
@@ -813,7 +831,7 @@ impl XhciDevice {
 }
 
 /// Build doorbell region ops.
-pub fn build_doorbell_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
+pub fn build_doorbell_ops(controller: &Arc<Mutex<XhciController>>) -> RegionOps {
     let doorbell_read = move |data: &mut [u8], addr: GuestAddress, offset: u64| -> bool {
         trace::usb_xhci_doorbell_read(&addr.0, &offset, &0);
         if !write_data_u32(data, 0) {
@@ -822,7 +840,7 @@ pub fn build_doorbell_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
         true
     };
 
-    let xhci = xhci_dev.clone();
+    let cloned_controller = controller.clone();
     let doorbell_write = move |data: &[u8], addr: GuestAddress, offset: u64| -> bool {
         let mut value = 0;
         if !read_data_u32(data, &mut value) {
@@ -831,9 +849,9 @@ pub fn build_doorbell_ops(xhci_dev: &Arc<Mutex<XhciDevice>>) -> RegionOps {
         }
 
         let slot_id = (offset >> 2) as u32;
-        let mut xhci_lock = xhci.lock().unwrap();
+        let mut locked_controller = cloned_controller.lock().unwrap();
 
-        if let Err(e) = xhci_lock.handle_doorbell_write(value, slot_id) {
+        if let Err(e) = locked_controller.handle_doorbell_write(value, slot_id) {
             error!("Doorbell write bypassed with error: {}", e);
         } else {
             trace::usb_xhci_doorbell_write(&addr.0, &offset, &value);
@@ -899,7 +917,7 @@ pub fn build_port_ops(xhci_port: &Arc<Mutex<UsbPort>>) -> RegionOps {
 }
 
 fn xhci_portsc_write(port: &Arc<Mutex<UsbPort>>, value: u32) -> Result<()> {
-    let xhci = port.lock().unwrap().xhci.upgrade().unwrap();
+    let controller = port.lock().unwrap().controller.upgrade().unwrap();
 
     let is_wpr = value & PORTSC_WPR == PORTSC_WPR;
     let is_pr = value & PORTSC_PR == PORTSC_PR;
@@ -912,7 +930,7 @@ fn xhci_portsc_write(port: &Arc<Mutex<UsbPort>>, value: u32) -> Result<()> {
         locked_port.portsc |= PORTSC_PR;
 
         let cmd: XhciAsyncCmd = XhciAsyncCmd::PortReset {
-            xhci: xhci.clone(),
+            controller: controller.clone(),
             port_id: locked_port.port_id,
             warm: is_wpr,
         };
@@ -921,7 +939,7 @@ fn xhci_portsc_write(port: &Arc<Mutex<UsbPort>>, value: u32) -> Result<()> {
     }
 
     // Lock controller first.
-    let mut locked_xhci = xhci.lock().unwrap();
+    let mut locked_controller = controller.lock().unwrap();
     let mut locked_port = port.lock().unwrap();
     let old_portsc = locked_port.portsc;
     let mut notify = 0;
@@ -943,7 +961,7 @@ fn xhci_portsc_write(port: &Arc<Mutex<UsbPort>>, value: u32) -> Result<()> {
     locked_port.portsc |= value & (PORTSC_PP | PORTSC_WCE | PORTSC_WDE | PORTSC_WOE);
     drop(locked_port);
     if notify != 0 {
-        locked_xhci.port_notify(port, notify)?;
+        locked_controller.port_notify(port, notify)?;
     }
     Ok(())
 }

@@ -55,7 +55,7 @@ use descriptor::{UsbDescriptor, UsbDescriptorOps};
 use machine_manager::qmp::qmp_channel::send_device_deleted_msg;
 use util::aio::{mem_from_buf, mem_to_buf, Iovec};
 use util::byte_code::ByteCode;
-use xhci::xhci_controller::{UsbPort, XhciDevice};
+use xhci::xhci_controller::{UsbPort, XhciController};
 
 const USB_MAX_ENDPOINTS: u32 = 15;
 /// USB max address.
@@ -497,10 +497,10 @@ pub trait UsbDevice: Send + Sync {
 
     /// Set the controller which the USB device attached.
     /// USB device need to kick controller in some cases.
-    fn set_controller(&mut self, cntlr: Weak<Mutex<XhciDevice>>);
+    fn set_controller(&mut self, cntlr: Weak<Mutex<XhciController>>);
 
     /// Get the controller which the USB device attached.
-    fn get_controller(&self) -> Option<Weak<Mutex<XhciDevice>>>;
+    fn get_controller(&self) -> Option<Weak<Mutex<XhciController>>>;
 
     /// Set the attached USB port.
     fn set_usb_port(&mut self, port: Option<Weak<Mutex<UsbPort>>>) {
@@ -580,8 +580,8 @@ pub trait UsbDevice: Send + Sync {
 /// Notify controller to process data request.
 pub fn notify_controller(dev: &Arc<Mutex<dyn UsbDevice>>, ep_id: u8) -> Result<()> {
     let locked_dev = dev.lock().unwrap();
-    let xhci = if let Some(cntlr) = &locked_dev.get_controller() {
-        cntlr.upgrade().unwrap()
+    let controller = if let Some(weak_controller) = &locked_dev.get_controller() {
+        weak_controller.upgrade().unwrap()
     } else {
         bail!("USB controller not found");
     };
@@ -595,7 +595,7 @@ pub fn notify_controller(dev: &Arc<Mutex<dyn UsbDevice>>, ep_id: u8) -> Result<(
     let wakeup = usb_dev.remote_wakeup & USB_DEVICE_REMOTE_WAKEUP == USB_DEVICE_REMOTE_WAKEUP;
     // Drop the small lock.
     drop(locked_dev);
-    let mut locked_xhci = xhci.lock().unwrap();
+    let mut locked_controller = controller.lock().unwrap();
     if wakeup {
         let mut locked_port = usb_port.lock().unwrap();
         let port_status = locked_port.get_port_link_state();
@@ -606,10 +606,10 @@ pub fn notify_controller(dev: &Arc<Mutex<dyn UsbDevice>>, ep_id: u8) -> Result<(
                 locked_port.portsc, port_status
             );
             drop(locked_port);
-            locked_xhci.port_notify(&usb_port, PORTSC_PLC)?;
+            locked_controller.port_notify(&usb_port, PORTSC_PLC)?;
         }
     }
-    if let Err(e) = locked_xhci.wakeup_endpoint(u32::from(slot_id), u32::from(ep_id), 0) {
+    if let Err(e) = locked_controller.wakeup_endpoint(u32::from(slot_id), u32::from(ep_id), 0) {
         error!("Failed to wakeup endpoint {:?}", e);
     }
     Ok(())

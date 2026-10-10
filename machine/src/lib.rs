@@ -92,7 +92,9 @@ use devices::usb::usbhost::UsbHostConfig;
 #[cfg(any(feature = "usb_base", feature = "usb_host"))]
 use devices::usb::xhci::xhci_async::{send_async_xhci_cmd, XhciAsyncCmd};
 #[cfg(feature = "usb_base")]
-use devices::usb::xhci::xhci_pci::{XhciConfig, XhciPciDevice};
+use devices::usb::xhci::xhci_controller::XhciController;
+#[cfg(feature = "usb_base")]
+use devices::usb::xhci::xhci_pci::{XhciPciConfig, XhciPciDevice};
 #[cfg(feature = "usb_base")]
 use devices::usb::UsbDevice;
 #[cfg(target_arch = "aarch64")]
@@ -253,6 +255,9 @@ pub struct MachineBase {
     pub(crate) net_devs: HashMap<String, Arc<Mutex<dyn VirtioDevice>>>,
     /// MMDS data store shared across both standard VM and microvm.
     pub(crate) mmds_store: Arc<Mutex<MmdsStore>>,
+    /// The VM's single xHCI controller, created by the PCI or the MMIO transport.
+    #[cfg(feature = "usb_base")]
+    xhci: Option<Arc<Mutex<XhciController>>>,
 }
 
 impl MachineBase {
@@ -331,6 +336,8 @@ impl MachineBase {
             migration_hypervisor,
             net_devs: HashMap::new(),
             mmds_store: Arc::new(Mutex::new(MmdsStore::new_default())),
+            #[cfg(feature = "usb_base")]
+            xhci: None,
         })
     }
 
@@ -1824,19 +1831,11 @@ pub trait MachineOps: MachineLifecycle {
 
     #[cfg(feature = "usb_base")]
     fn check_id_existed_in_xhci(&mut self, id: &str) -> Result<bool> {
-        let vm_config = self.get_vm_config();
-        let locked_vmconfig = vm_config.lock().unwrap();
-        let parent_dev = self
-            .get_pci_dev_by_id_and_type(&locked_vmconfig, None, "nec-usb-xhci")
-            .with_context(|| "Can not find parent device from pci bus")?;
-        let locked_parent_dev = parent_dev.lock().unwrap();
-        let xhci_pci = locked_parent_dev
-            .as_any()
-            .downcast_ref::<XhciPciDevice>()
-            .with_context(|| "PciDevOps can not downcast to XhciPciDevice")?;
-        let mut locked_xhci = xhci_pci.xhci.lock().unwrap();
-        let port = locked_xhci.find_usb_port_by_id(id);
-        Ok(port.is_some())
+        let Ok(controller) = self.get_usb_controller() else {
+            return Ok(false);
+        };
+        let found = controller.lock().unwrap().find_usb_port_by_id(id).is_some();
+        Ok(found)
     }
 
     #[cfg(not(feature = "usb_base"))]
@@ -1844,8 +1843,15 @@ pub trait MachineOps: MachineLifecycle {
         Ok(false)
     }
 
+    #[cfg(feature = "usb_base")]
+    fn get_usb_controller(&mut self) -> Result<Arc<Mutex<XhciController>>> {
+        match self.machine_base().xhci {
+            Some(ref controller) => Ok(controller.clone()),
+            None => bail!("No XHCI controller found"),
+        }
+    }
+
     fn check_device_id_existed(&mut self, name: &str) -> Result<()> {
-        // If there is no pci bus, skip the id check, such as micro vm.
         if let Ok(pci_host) = self.get_pci_host() {
             // Because device_del needs an id when removing a device, it's necessary to ensure that
             // the id is unique.
@@ -1857,9 +1863,20 @@ pub trait MachineOps: MachineLifecycle {
             {
                 bail!("Device id {} existed", name);
             }
-            if self.check_id_existed_in_xhci(name).unwrap_or_default() {
-                bail!("Device id {} existed in xhci", name);
-            }
+        }
+        // microVM has no PCI bus and does not require a device id.
+        if name.is_empty() {
+            return Ok(());
+        }
+        if self
+            .get_sysbus_devices()
+            .values()
+            .any(|dev| dev.lock().unwrap().name() == name)
+        {
+            bail!("Device id {} existed", name);
+        }
+        if self.check_id_existed_in_xhci(name)? {
+            bail!("Device id {} existed in xhci", name);
         }
         Ok(())
     }
@@ -2739,15 +2756,21 @@ pub trait MachineOps: MachineLifecycle {
     /// * `cfg_args` - XHCI Configuration.
     #[cfg(feature = "usb_base")]
     fn add_usb_xhci(&mut self, cfg_args: &str) -> Result<()> {
-        let device_cfg = XhciConfig::try_parse_from(str_slip_to_clap(cfg_args, true, false))?;
+        if self.machine_base().xhci.is_some() {
+            bail!("Only one xHCI device is supported");
+        }
+
+        let device_cfg = XhciPciConfig::try_parse_from(str_slip_to_clap(cfg_args, true, false))?;
         let bdf = PciBdf::new(device_cfg.bus.clone(), device_cfg.addr);
         let (devfn, parent_bus) = self.get_devfn_and_parent_bus(&bdf)?;
 
-        let pcidev = XhciPciDevice::new(&device_cfg, devfn, parent_bus, self.get_sys_mem());
+        let pcidev = XhciPciDevice::new(&device_cfg, devfn, parent_bus, self.get_sys_mem())?;
 
-        pcidev
+        let xhci_pci_dev = pcidev
             .realize()
             .with_context(|| "Failed to realize usb xhci device")?;
+        self.machine_base_mut().xhci = Some(xhci_pci_dev.lock().unwrap().controller().clone());
+
         Ok(())
     }
 
@@ -2843,25 +2866,14 @@ pub trait MachineOps: MachineLifecycle {
     ///
     /// # Arguments
     ///
-    /// * `vm_config` - VM configuration.
     /// * `usb_dev` - Usb device.
     #[cfg(feature = "usb_base")]
     fn attach_usb_to_xhci_controller(
         &mut self,
-        vm_config: &mut VmConfig,
+        _vm_config: &mut VmConfig,
         usb_dev: Arc<Mutex<dyn UsbDevice>>,
     ) -> Result<()> {
-        let parent_dev = self
-            .get_pci_dev_by_id_and_type(vm_config, None, "nec-usb-xhci")
-            .with_context(|| "Can not find parent device from pci bus")?;
-        let locked_parent_dev = parent_dev.lock().unwrap();
-        let xhci_pci = locked_parent_dev
-            .as_any()
-            .downcast_ref::<XhciPciDevice>()
-            .with_context(|| "PciDevOps can not downcast to XhciPciDevice")?;
-        xhci_pci.attach_device(&(usb_dev))?;
-
-        Ok(())
+        XhciController::attach_device(&self.get_usb_controller()?, &usb_dev)
     }
 
     #[cfg(not(feature = "usb_base"))]
@@ -2885,9 +2897,7 @@ pub trait MachineOps: MachineLifecycle {
         vm_config: Arc<Mutex<VmConfig>>,
         id: String,
     ) -> Result<()> {
-        let parent_dev = self
-            .get_pci_dev_by_id_and_type(&vm_config.lock().unwrap(), None, "nec-usb-xhci")
-            .with_context(|| "Can not find parent device from pci bus")?;
+        let parent_dev = self.get_usb_controller()?;
 
         let cmd = XhciAsyncCmd::DeviceDetach {
             id,
@@ -2991,9 +3001,7 @@ pub trait MachineOps: MachineLifecycle {
             "usb-host" => {
                 let config =
                     UsbHostConfig::try_parse_from(str_slip_to_clap(cfg_args, true, false))?;
-                let parent_dev = self
-                    .get_pci_dev_by_id_and_type(vm_config, None, "nec-usb-xhci")
-                    .with_context(|| "No nec-usb-xhci device found")?;
+                let parent_dev = self.get_usb_controller()?;
 
                 let update_vm_config = self.get_vm_config();
 

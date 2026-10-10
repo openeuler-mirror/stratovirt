@@ -24,7 +24,7 @@ use super::descriptor::{
     UsbDescriptorOps, UsbDeviceDescriptor, UsbEndpointDescriptor, UsbInterfaceDescriptor,
 };
 use super::hid::{Hid, HidDevState, HidType, QUEUE_LENGTH, QUEUE_MASK};
-use super::xhci::xhci_controller::{endpoint_number_to_id, XhciDevice};
+use super::xhci::xhci_controller::{endpoint_number_to_id, XhciController};
 use super::{
     config::*, notify_controller, UsbDevState, UsbDevice, UsbDeviceBase, UsbDeviceRequest,
     UsbPacket, UsbPacketStatus, USB_DEVICE_BUFFER_DEFAULT_LEN,
@@ -135,7 +135,7 @@ pub struct UsbTablet {
     base: UsbDeviceBase,
     hid: Hid,
     /// USB controller used to notify controller to transfer data.
-    cntlr: Option<Weak<Mutex<XhciDevice>>>,
+    cntlr: Option<Weak<Mutex<XhciController>>>,
 }
 
 #[derive(DescSerde, Deserialize, Serialize)]
@@ -318,11 +318,11 @@ impl UsbDevice for UsbTablet {
         self.hid.handle_data_packet(&mut locked_p);
     }
 
-    fn set_controller(&mut self, cntlr: Weak<Mutex<XhciDevice>>) {
+    fn set_controller(&mut self, cntlr: Weak<Mutex<XhciController>>) {
         self.cntlr = Some(cntlr);
     }
 
-    fn get_controller(&self) -> Option<Weak<Mutex<XhciDevice>>> {
+    fn get_controller(&self) -> Option<Weak<Mutex<XhciController>>> {
         self.cntlr.clone()
     }
 }

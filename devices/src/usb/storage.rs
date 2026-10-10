@@ -25,7 +25,7 @@ use super::descriptor::{
     UsbConfigDescriptor, UsbDescConfig, UsbDescDevice, UsbDescEndpoint, UsbDescIface,
     UsbDescriptorOps, UsbDeviceDescriptor, UsbEndpointDescriptor, UsbInterfaceDescriptor,
 };
-use super::xhci::xhci_controller::XhciDevice;
+use super::xhci::xhci_controller::XhciController;
 use super::{config::*, USB_DEVICE_BUFFER_DEFAULT_LEN};
 use super::{UsbDevice, UsbDeviceBase, UsbDeviceRequest, UsbPacket, UsbPacketStatus};
 use crate::ScsiBus::{
@@ -243,7 +243,7 @@ pub struct UsbStorage {
     base: UsbDeviceBase,
     state: UsbStorageState,
     /// USB controller used to notify controller to transfer data.
-    cntlr: Option<Weak<Mutex<XhciDevice>>>,
+    cntlr: Option<Weak<Mutex<XhciController>>>,
     /// Configuration of the USB storage device.
     pub dev_cfg: UsbStorageConfig,
     /// Configuration of the USB storage device's drive.
@@ -627,11 +627,11 @@ impl UsbDevice for UsbStorage {
         }
     }
 
-    fn set_controller(&mut self, cntlr: Weak<Mutex<XhciDevice>>) {
+    fn set_controller(&mut self, cntlr: Weak<Mutex<XhciController>>) {
         self.cntlr = Some(cntlr);
     }
 
-    fn get_controller(&self) -> Option<Weak<Mutex<XhciDevice>>> {
+    fn get_controller(&self) -> Option<Weak<Mutex<XhciController>>> {
         self.cntlr.clone()
     }
 }

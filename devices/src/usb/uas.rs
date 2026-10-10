@@ -30,7 +30,7 @@ use super::descriptor::{
     UsbSuperSpeedCapDescriptor, UsbSuperSpeedEndpointCompDescriptor,
 };
 use super::storage::{UsbStorage, UsbStorageConfig, GET_MAX_LUN, MASS_STORAGE_RESET};
-use super::xhci::xhci_controller::XhciDevice;
+use super::xhci::xhci_controller::XhciController;
 use super::{
     UsbDevice, UsbDeviceBase, UsbDeviceRequest, UsbPacket, UsbPacketStatus,
     USB_DEVICE_BUFFER_DEFAULT_LEN,
@@ -1083,9 +1083,9 @@ impl UsbDevice for UsbUas {
         }
     }
 
-    fn set_controller(&mut self, _cntlr: std::sync::Weak<Mutex<XhciDevice>>) {}
+    fn set_controller(&mut self, _cntlr: std::sync::Weak<Mutex<XhciController>>) {}
 
-    fn get_controller(&self) -> Option<Weak<Mutex<XhciDevice>>> {
+    fn get_controller(&self) -> Option<Weak<Mutex<XhciController>>> {
         None
     }
 }

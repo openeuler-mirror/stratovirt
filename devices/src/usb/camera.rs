@@ -25,7 +25,7 @@ use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::camera_media_type_guid::MEDIA_TYPE_GUID_HASHMAP;
-use super::xhci::xhci_controller::XhciDevice;
+use super::xhci::xhci_controller::XhciController;
 use crate::camera_backend::{
     create_cam_backend, get_bit_rate, get_video_frame_size, CamBasicFmt, CameraAvailCallback,
     CameraBackend, CameraBrokenCallback, CameraFormatList, CameraFrame, CameraNotifyCallback,
@@ -905,9 +905,9 @@ impl UsbDevice for UsbCamera {
         }
     }
 
-    fn set_controller(&mut self, _cntlr: Weak<Mutex<XhciDevice>>) {}
+    fn set_controller(&mut self, _cntlr: Weak<Mutex<XhciController>>) {}
 
-    fn get_controller(&self) -> Option<Weak<Mutex<XhciDevice>>> {
+    fn get_controller(&self) -> Option<Weak<Mutex<XhciController>>> {
         None
     }
 }
