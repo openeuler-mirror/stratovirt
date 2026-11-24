@@ -41,7 +41,7 @@ use devices::{pci::MsiVector, IrqManager, LineIrqManager, MsiIrqManager, Trigger
 #[cfg(target_arch = "aarch64")]
 use devices::{GICVersion, GICv3, ICGICConfig, InterruptController, GIC_IRQ_INTERNAL};
 use machine_manager::machine::HypervisorType;
-use migration::{DeviceStateDesc, FieldDesc, MigrateMemSlot, MigrateOps};
+use migration::{DeviceStateDesc, FieldDesc, MigrateMemSlot, MigrateOps, MigrationManager};
 use migration_derive::{ByteCode, Desc};
 use util::test_helper::{add_msix_msg, IntxInfo, TEST_INTX_LIST};
 
@@ -127,7 +127,6 @@ impl HypervisorOps for TestHypervisor {
 #[derive(Copy, Clone, Desc, ByteCode)]
 #[desc_version(compat_version = "0.1.0")]
 pub struct TestCpu {
-    #[allow(unused)]
     id: u8,
 }
 
@@ -198,7 +197,7 @@ impl CPUHypervisorOps for TestCpu {
     }
 
     fn get_state_vec(&self, _arch_cpu: Arc<Mutex<ArchCPU>>) -> Result<Vec<u8>> {
-        Ok(Vec::new())
+        Ok(vec![self.id])
     }
 
     fn set_state(&self, _state: &[u8], _arch_cpu: Arc<Mutex<ArchCPU>>) -> Result<()> {
@@ -206,7 +205,7 @@ impl CPUHypervisorOps for TestCpu {
     }
 
     fn get_device_alias(&self) -> u64 {
-        0
+        MigrationManager::get_desc_alias(&TestCpu::descriptor().name).unwrap_or(!0)
     }
 
     fn get_device_desc(&self) -> DeviceStateDesc {
