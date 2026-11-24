@@ -323,13 +323,11 @@ impl MigrationManager {
 
         #[cfg(target_arch = "x86_64")]
         {
-            // Save kvm device state.
-            locked_vmm
-                .kvm
-                .as_ref()
-                .unwrap()
-                .save_device(translate_id(KVM_SNAPSHOT_ID), fd)
-                .with_context(|| "Failed to save kvm state")?;
+            // KVM is absent with the test accelerator, same as on restore.
+            if let Some(kvm) = &locked_vmm.kvm {
+                kvm.save_device(translate_id(KVM_SNAPSHOT_ID), fd)
+                    .with_context(|| "Failed to save kvm state")?;
+            }
         }
 
         #[cfg(target_arch = "aarch64")]
@@ -491,12 +489,10 @@ impl MigrationManager {
 
         #[cfg(target_arch = "x86_64")]
         {
-            locked_vmm
-                .kvm
-                .as_ref()
-                .unwrap()
-                .notify_status(save, status)
-                .with_context(|| "Failed to notify status to kvm")?;
+            if let Some(kvm) = &locked_vmm.kvm {
+                kvm.notify_status(save, status)
+                    .with_context(|| "Failed to notify status to kvm")?;
+            }
         }
 
         #[cfg(target_arch = "aarch64")]
