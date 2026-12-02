@@ -482,7 +482,39 @@ impl VirtioBase {
         state: &VirtioBaseState,
         mem_space: Arc<AddressSpace>,
         interrupt_cb: Arc<VirtioInterrupt>,
-    ) {
+    ) -> Result<()> {
+        if state.queues_config.len() < self.queue_num {
+            bail!(VirtioError::InvalidMigrationState(format!(
+                "queues_config length {} is less than device queue num {}",
+                state.queues_config.len(),
+                self.queue_num
+            )));
+        }
+        if state.queue_num > self.queue_num {
+            bail!(VirtioError::InvalidMigrationState(format!(
+                "activated queue num {} exceeds device queue num {}",
+                state.queue_num, self.queue_num
+            )));
+        }
+
+        // Build and validate everything into local variables first, and commit
+        // the base state only after all checks pass, so that a malformed
+        // migration stream cannot leave a half-restored dirty state behind.
+        let mut queues_config = state.queues_config[..self.queue_num].to_vec();
+        let mut queues = Vec::with_capacity(state.queue_num);
+        for queue_config in queues_config.iter_mut().take(state.queue_num) {
+            if queue_config.ready {
+                queue_config.set_addr_cache(
+                    mem_space.clone(),
+                    interrupt_cb.clone(),
+                    self.driver_features,
+                    &self.broken,
+                );
+            }
+            let queue = Queue::new(*queue_config, state.queue_type)?;
+            queues.push(Arc::new(Mutex::new(queue)));
+        }
+
         self.device_activated
             .store(state.device_activated, Ordering::SeqCst);
         self.hfeatures_sel = state.hfeatures_sel;
@@ -496,28 +528,11 @@ impl VirtioBase {
         self.queue_select = state.queue_select;
         self.config_vector
             .store(state.config_vector, Ordering::SeqCst);
-        self.queues_config = state.queues_config[..self.queue_num].to_vec();
+        self.queues_config = queues_config;
         self.queue_type = state.queue_type;
-
-        if state.queue_num == 0 {
-            return;
-        }
-
-        let mut queues = Vec::with_capacity(self.queue_num);
-        for queue_config in self.queues_config.iter_mut().take(state.queue_num) {
-            if queue_config.ready {
-                queue_config.set_addr_cache(
-                    mem_space.clone(),
-                    interrupt_cb.clone(),
-                    self.driver_features,
-                    &self.broken,
-                );
-            }
-            queues.push(Arc::new(Mutex::new(
-                Queue::new(*queue_config, self.queue_type).unwrap(),
-            )));
-        }
         self.queues = queues;
+
+        Ok(())
     }
 }
 
@@ -1053,6 +1068,11 @@ mod tests {
     use machine_manager::config::IothreadConfig;
     use machine_manager::event_loop::EventLoop;
 
+    use super::{
+        QueueConfig, VirtioBase, VirtioBaseState, VirtioInterrupt, MAX_VIRTIO_QUEUE,
+        QUEUE_TYPE_SPLIT_VRING,
+    };
+
     pub const MEMORY_SIZE: u64 = 1024 * 1024;
 
     pub fn sysbus_init() -> Arc<Mutex<SysBus>> {
@@ -1119,5 +1139,150 @@ mod tests {
             bundle_name: None,
         };
         EventLoop::object_init(&Some(vec![io_conf])).unwrap();
+    }
+
+    fn set_state_interrupt_cb() -> Arc<VirtioInterrupt> {
+        Arc::new(Box::new(|_, _, _| Ok(())))
+    }
+
+    #[test]
+    fn test_set_state_reject_short_queues_config() {
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queue_select: 1,
+            queues_config: vec![QueueConfig::default(); 1],
+            queue_num: 1,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_err());
+        assert_eq!(base.queue_select, 0);
+        assert_eq!(base.queues_config.len(), 2);
+    }
+
+    #[test]
+    fn test_set_state_reject_exceed_queue_num() {
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queue_select: 1,
+            queues_config: vec![QueueConfig::default(); MAX_VIRTIO_QUEUE],
+            queue_num: 3,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_err());
+        assert_eq!(base.queue_select, 0);
+        assert_eq!(base.queues_config.len(), 2);
+    }
+
+    #[test]
+    fn test_set_state_reject_invalid_queue_type() {
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queues_config: vec![QueueConfig::default(); MAX_VIRTIO_QUEUE],
+            queue_num: 1,
+            queue_type: u16::MAX,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_err());
+        assert_eq!(base.queue_type, QUEUE_TYPE_SPLIT_VRING);
+        assert_eq!(base.queue_select, 0);
+        assert_eq!(base.queues_config.len(), 2);
+        assert!(base.queues.is_empty());
+    }
+
+    #[test]
+    fn test_set_state_success() {
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queue_select: 1,
+            queues_config: vec![QueueConfig::default(); MAX_VIRTIO_QUEUE],
+            queue_num: 1,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_ok());
+        assert_eq!(base.queue_select, 1);
+        assert_eq!(base.queues_config.len(), 2);
+        assert_eq!(base.queues.len(), 1);
+
+        let mut fresh_base = VirtioBase::new(0, 2, 256);
+        let zero_queue_state = VirtioBaseState {
+            queues_config: vec![QueueConfig::default(); MAX_VIRTIO_QUEUE],
+            queue_num: 0,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = fresh_base.set_state(
+            &zero_queue_state,
+            address_space_init(),
+            set_state_interrupt_cb(),
+        );
+
+        assert!(ret.is_ok());
+        assert!(fresh_base.queues.is_empty());
+    }
+
+    #[test]
+    fn test_set_state_failed_restore_keeps_previous_state() {
+        let mut queues_config = vec![QueueConfig::default(); MAX_VIRTIO_QUEUE];
+        queues_config[0].ready = true;
+        queues_config[0].size = 256;
+        queues_config[0].max_size = 256;
+        queues_config[0].desc_table = GuestAddress(0);
+        queues_config[0].avail_ring = GuestAddress(0x1000);
+        queues_config[0].used_ring = GuestAddress(0x2000);
+
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queue_select: 1,
+            queues_config,
+            queue_num: 1,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+        assert!(ret.is_ok());
+        assert_eq!(base.queue_select, 1);
+        assert_eq!(base.queues.len(), 1);
+
+        // A second restore attempt with a malformed stream must fail and
+        // leave the previously restored state untouched.
+        let mut bad_config = vec![QueueConfig::default(); MAX_VIRTIO_QUEUE];
+        bad_config[0].ready = true;
+        bad_config[0].size = 256;
+        bad_config[0].max_size = 256;
+        let bad_state = VirtioBaseState {
+            queue_select: 0,
+            queues_config: bad_config,
+            queue_num: 1,
+            queue_type: u16::MAX,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&bad_state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_err());
+        assert_eq!(base.queue_select, 1);
+        assert_eq!(base.queue_type, QUEUE_TYPE_SPLIT_VRING);
+        assert_eq!(base.queues_config.len(), 2);
+        assert_eq!(base.queues_config[0].desc_table, GuestAddress(0));
+        assert_eq!(base.queues_config[0].avail_ring, GuestAddress(0x1000));
+        assert_eq!(base.queues_config[0].used_ring, GuestAddress(0x2000));
+        assert_eq!(base.queues.len(), 1);
     }
 }

@@ -524,11 +524,14 @@ impl StateTransfer for VirtioMmioDevice {
             .with_context(|| migration::error::MigrationError::FromBytesError("MMIO_DEVICE"))?;
 
         let mut locked_dev = self.device.lock().unwrap();
-        locked_dev.virtio_base_mut().set_state(
-            &mmio_state.virtio_base,
-            self.mem_space.clone(),
-            self.interrupt_cb.clone().unwrap(),
-        );
+        locked_dev
+            .virtio_base_mut()
+            .set_state(
+                &mmio_state.virtio_base,
+                self.mem_space.clone(),
+                self.interrupt_cb.clone().unwrap(),
+            )
+            .with_context(|| "Failed to restore virtio base state")?;
         Ok(())
     }
 
