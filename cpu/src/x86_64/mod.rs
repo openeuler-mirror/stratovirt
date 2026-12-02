@@ -68,6 +68,7 @@ pub enum X86RegsIndex {
     Xsave,
     Xcrs,
     DebugRegs,
+    GuestSsp,
 }
 
 /// X86 CPU booting configure information
@@ -137,6 +138,8 @@ pub struct X86CPUState {
     pub xsave: Xsave,
     pub xcrs: Xcrs,
     pub debugregs: DebugRegs,
+    /// Guest Shadow Stack Pointer, valid only when CET shadown stack is supported.
+    pub guest_ssp: u64,
 }
 
 impl Clone for X86CPUState {
@@ -163,6 +166,7 @@ impl Clone for X86CPUState {
             xsave,
             xcrs: self.xcrs,
             debugregs: self.debugregs,
+            guest_ssp: self.guest_ssp,
         }
     }
 }
@@ -210,6 +214,7 @@ impl X86CPUState {
         self.xsave.region = locked_cpu_state.xsave.region;
         self.xcrs = locked_cpu_state.xcrs;
         self.debugregs = locked_cpu_state.debugregs;
+        self.guest_ssp = locked_cpu_state.guest_ssp;
     }
 
     /// Set cpu topology
