@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use kvm_bindings::*;
-use vmm_sys_util::{ioctl_ioc_nr, ioctl_ior_nr, ioctl_iow_nr, ioctl_iowr_nr};
+use vmm_sys_util::{
+    ioctl::{ioctl_with_mut_ref, ioctl_with_ref},
+    ioctl_ioc_nr, ioctl_ior_nr, ioctl_iow_nr, ioctl_iowr_nr,
+};
 
 use crate::kvm::listener::KvmIoListener;
 use crate::kvm::{KvmCpu, KvmHypervisor};
@@ -44,6 +47,15 @@ ioctl_ior_nr!(KVM_GET_XCRS, KVMIO, 0xa6, kvm_xcrs);
 ioctl_ior_nr!(KVM_GET_DEBUGREGS, KVMIO, 0xa1, kvm_debugregs);
 ioctl_ior_nr!(KVM_GET_LAPIC, KVMIO, 0x8e, kvm_lapic_state);
 ioctl_iowr_nr!(KVM_GET_MSRS, KVMIO, 0x88, kvm_msrs);
+ioctl_iow_nr!(KVM_GET_ONE_REG, KVMIO, 0xab, kvm_one_reg);
+ioctl_iow_nr!(KVM_SET_ONE_REG, KVMIO, 0xac, kvm_one_reg);
+
+/// KVM-defined register index for the guest Shadow Stack Pointer.
+/// See: arch/x86/include/uapi/asm/kvm.h
+const KVM_REG_GUEST_SSP: u64 = 0;
+const KVM_X86_REG_TYPE_KVM: u64 = 3;
+const KVM_REG_GUEST_SSP_ID: u64 =
+    KVM_REG_X86 | (KVM_X86_REG_TYPE_KVM << 32) | KVM_REG_SIZE_U64 | KVM_REG_GUEST_SSP;
 
 impl KvmHypervisor {
     pub fn arch_init(&self) -> Result<()> {
@@ -75,6 +87,43 @@ impl KvmHypervisor {
 }
 
 impl KvmCpu {
+    fn get_guest_ssp(&self) -> Result<u64> {
+        let mut ssp: u64 = 0;
+        let mut reg = kvm_one_reg {
+            id: KVM_REG_GUEST_SSP_ID,
+            addr: &mut ssp as *mut u64 as u64,
+        };
+        // SAFETY: `reg` and the buffer it points to are valid for the
+        // duration of the ioctl, which only writes the register value.
+        let ret = unsafe { ioctl_with_mut_ref(&*self.fd, KVM_GET_ONE_REG(), &mut reg) };
+        if ret < 0 {
+            bail!(
+                "Failed to get guest ssp for CPU {}: {}",
+                self.id,
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(ssp)
+    }
+
+    fn set_guest_ssp(&self, ssp: u64) -> Result<()> {
+        let reg = kvm_one_reg {
+            id: KVM_REG_GUEST_SSP_ID,
+            addr: &ssp as *const u64 as u64,
+        };
+        // SAFETY: `reg` points to a valid `u64` for the duration of the
+        // ioctl, which only reads the register value.
+        let ret = unsafe { ioctl_with_ref(&*self.fd, KVM_SET_ONE_REG(), &reg) };
+        if ret < 0 {
+            bail!(
+                "Failed to set guest ssp for CPU {}: {}",
+                self.id,
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+
     pub fn arch_init_pmu(&self) -> Result<()> {
         Ok(())
     }
@@ -177,6 +226,11 @@ impl KvmCpu {
                 locked_arch_cpu.debugregs = self.fd.get_debug_regs()?;
                 trace::kvm_get_debug_regs(self.id, &locked_arch_cpu.debugregs);
             }
+            RegsIndex::GuestSsp => {
+                if self.caps.has_cet_ss() {
+                    locked_arch_cpu.guest_ssp = self.get_guest_ssp()?;
+                }
+            }
         }
 
         Ok(())
@@ -255,6 +309,11 @@ impl KvmCpu {
                     .set_debug_regs(&locked_arch_cpu.debugregs)
                     .with_context(|| format!("Failed to set debug register for CPU {}", apic_id))?;
             }
+            RegsIndex::GuestSsp => {
+                if self.caps.has_cet_ss() {
+                    self.set_guest_ssp(locked_arch_cpu.guest_ssp)?;
+                }
+            }
         }
 
         Ok(())
@@ -290,6 +349,10 @@ impl KvmCpu {
             .set_regs(&locked_arch_cpu.regs)
             .with_context(|| format!("Failed to set regs for CPU {}", apic_id))?;
         trace::kvm_set_regs(self.id, &locked_arch_cpu.regs);
+
+        if self.caps.has_cet_ss() {
+            self.set_guest_ssp(locked_arch_cpu.guest_ssp)?;
+        }
 
         if self.caps.has_xsave {
             self.fd
@@ -352,6 +415,7 @@ impl KvmCpu {
         self.arch_get_regs(arch_cpu.clone(), RegsIndex::LapicState)?;
         self.arch_get_regs(arch_cpu.clone(), RegsIndex::MsrEntry)?;
         self.arch_get_regs(arch_cpu.clone(), RegsIndex::VcpuEvents)?;
+        self.arch_get_regs(arch_cpu.clone(), RegsIndex::GuestSsp)?;
 
         Ok(arch_cpu.lock().unwrap().as_bytes().to_vec())
     }
