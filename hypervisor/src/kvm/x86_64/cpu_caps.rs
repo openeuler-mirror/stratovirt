@@ -42,6 +42,8 @@ const MSR_IA32_MISC_ENABLE_FAST_STRING: ::std::os::raw::c_uint = 0x1;
 const MSR_IA32_VMX_BASIC: ::std::os::raw::c_uint = 0x480;
 /// See: https://elixir.bootlin.com/linux/v4.19.123/source/arch/x86/include/asm/msr-index.h#L794
 const MSR_IA32_VMX_VMFUNC: ::std::os::raw::c_uint = 0x491;
+/// CET shadow stack support, CPUID.(EAX=7,ECX=0):ECX[7].
+const X86_FEATURE_CET_SS: u32 = 7;
 
 /// Capabilities for x86 cpu.
 #[allow(clippy::upper_case_acronyms)]
@@ -108,5 +110,11 @@ impl X86CPUCaps {
 
     pub fn supported_cpuid(&self) -> CpuId {
         self.supported_cpuid.clone()
+    }
+
+    pub fn has_cet_ss(&self) -> bool {
+        self.supported_cpuid.as_slice().iter().any(|entry| {
+            entry.function == 7 && entry.index == 0 && (entry.ecx & (1 << X86_FEATURE_CET_SS)) != 0
+        })
     }
 }
