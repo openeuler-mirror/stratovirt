@@ -502,7 +502,7 @@ impl VirtioBase {
         // migration stream cannot leave a half-restored dirty state behind.
         let mut queues_config = state.queues_config[..self.queue_num].to_vec();
         let mut queues = Vec::with_capacity(state.queue_num);
-        for queue_config in queues_config.iter_mut().take(state.queue_num) {
+        for (index, queue_config) in queues_config.iter_mut().enumerate().take(state.queue_num) {
             if queue_config.ready {
                 queue_config.set_addr_cache(
                     mem_space.clone(),
@@ -512,6 +512,12 @@ impl VirtioBase {
                 );
             }
             let queue = Queue::new(*queue_config, state.queue_type)?;
+            if queue_config.ready && !queue.is_valid(&mem_space) {
+                bail!(VirtioError::InvalidMigrationState(format!(
+                    "queue {} is invalid",
+                    index
+                )));
+            }
             queues.push(Arc::new(Mutex::new(queue)));
         }
 
@@ -1201,11 +1207,70 @@ mod tests {
     }
 
     #[test]
-    fn test_set_state_success() {
+    fn test_set_state_reject_invalid_vring() {
+        let mut queues_config = vec![QueueConfig::default(); MAX_VIRTIO_QUEUE];
+        queues_config[0].ready = true;
+        queues_config[0].size = 0;
+        queues_config[0].max_size = 256;
+
         let mut base = VirtioBase::new(0, 2, 256);
         let state = VirtioBaseState {
             queue_select: 1,
-            queues_config: vec![QueueConfig::default(); MAX_VIRTIO_QUEUE],
+            queues_config,
+            queue_num: 1,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_err());
+        assert_eq!(base.queue_select, 0);
+        assert_eq!(base.queues_config.len(), 2);
+        assert!(!base.queues_config[0].ready);
+        assert!(base.queues.is_empty());
+    }
+
+    #[test]
+    fn test_set_state_reject_vring_out_of_memory() {
+        let mut queues_config = vec![QueueConfig::default(); MAX_VIRTIO_QUEUE];
+        queues_config[0].ready = true;
+        queues_config[0].size = 256;
+        queues_config[0].max_size = 256;
+        queues_config[0].desc_table = GuestAddress(MEMORY_SIZE);
+
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queue_select: 1,
+            queues_config,
+            queue_num: 1,
+            queue_type: QUEUE_TYPE_SPLIT_VRING,
+            ..Default::default()
+        };
+
+        let ret = base.set_state(&state, address_space_init(), set_state_interrupt_cb());
+
+        assert!(ret.is_err());
+        assert_eq!(base.queue_select, 0);
+        assert_eq!(base.queues_config.len(), 2);
+        assert!(!base.queues_config[0].ready);
+        assert!(base.queues.is_empty());
+    }
+
+    #[test]
+    fn test_set_state_success() {
+        let mut queues_config = vec![QueueConfig::default(); MAX_VIRTIO_QUEUE];
+        queues_config[0].ready = true;
+        queues_config[0].size = 256;
+        queues_config[0].max_size = 256;
+        queues_config[0].desc_table = GuestAddress(0);
+        queues_config[0].avail_ring = GuestAddress(0x1000);
+        queues_config[0].used_ring = GuestAddress(0x2000);
+
+        let mut base = VirtioBase::new(0, 2, 256);
+        let state = VirtioBaseState {
+            queue_select: 1,
+            queues_config,
             queue_num: 1,
             queue_type: QUEUE_TYPE_SPLIT_VRING,
             ..Default::default()
