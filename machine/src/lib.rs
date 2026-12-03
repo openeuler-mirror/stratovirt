@@ -271,10 +271,12 @@ impl MachineBase {
             vm_config.machine_config.max_cpus,
         );
         let machine_ram = Arc::new(Region::init_container_region(u64::MAX, "MachineRam"));
+        let ioeventfd_enabled = vm_config.machine_config.hypervisor == HypervisorType::Kvm;
         let sys_mem = AddressSpace::new(
             Region::init_container_region(u64::MAX, "SysMem"),
             "sys_mem",
             Some(machine_ram.clone()),
+            ioeventfd_enabled,
         )
         .with_context(|| MachineError::CrtIoSpaceErr)?;
 
@@ -283,6 +285,7 @@ impl MachineBase {
             Region::init_container_region(1 << 16, "SysIo"),
             "SysIo",
             None,
+            ioeventfd_enabled,
         )
         .with_context(|| MachineError::CrtIoSpaceErr)?;
         let sysbus = SysBus::new(
@@ -386,11 +389,10 @@ impl MachineBase {
         }
     }
 
-    fn mmio_write(&self, addr: u64, mut data: &[u8]) -> bool {
-        let count = data.len() as u64;
+    fn mmio_write(&self, addr: u64, data: &[u8]) -> bool {
         if let Err(e) = self
             .sys_mem
-            .write(&mut data, GuestAddress(addr), count, AddressAttr::MMIO)
+            .write_bytes(data, GuestAddress(addr), AddressAttr::MMIO)
         {
             error!("Failed to mmio write addr {:x}, error: {:?}", addr, e);
             false
@@ -1089,7 +1091,7 @@ pub trait MachineOps: MachineLifecycle {
     ) -> Result<()> {
         use cpu::PVTIME_SIZE_PER_CPU;
 
-        if vcpu_cfg.steal_time {
+        if vcpu_cfg.steal_time.is_on() {
             let pvtime_size = PVTIME_SIZE_PER_CPU * max_cpus as u64;
             if pvtime_size > pvtime_reg_size {
                 bail!("pvtime requires a {pvtime_size} for {max_cpus} cpus, but only {pvtime_reg_size} has been reserved");
@@ -1110,13 +1112,16 @@ pub trait MachineOps: MachineLifecycle {
             register_ram_region("pvtime".to_string(), host_mmap)?;
         }
         for cpu in self.machine_base().cpus.iter() {
-            if vcpu_cfg.pmu {
+            if vcpu_cfg.pmu.is_on() {
                 cpu.hypervisor_cpu.init_pmu()?;
             }
 
-            if vcpu_cfg.steal_time {
-                cpu.hypervisor_cpu.init_pvtime(pvtime_reg_base)?
+            if vcpu_cfg.steal_time.is_on() {
+                cpu.hypervisor_cpu.init_pvtime(pvtime_reg_base)?;
             }
+
+            #[cfg(target_arch = "aarch64")]
+            cpu.hypervisor_cpu.vcpu_post_init(vcpu_cfg)?;
         }
         Ok(())
     }

@@ -1006,11 +1006,12 @@ impl VirtioPciDevice {
         }
 
         let result = if is_write {
-            let mut data = self.base.config.config[pci_cfg_data_offset..].as_ref();
-            self.sys_mem.write(
-                &mut data,
+            let data = self.base.config.config
+                [pci_cfg_data_offset..pci_cfg_data_offset + len as usize]
+                .as_ref();
+            self.sys_mem.write_bytes(
+                data,
                 GuestAddress(bar_base + u64::from(off)),
-                u64::from(len),
                 AddressAttr::MMIO,
             )
         } else {
@@ -1381,11 +1382,6 @@ impl StateTransfer for VirtioPciDevice {
 
 impl MigrationHook for VirtioPciDevice {
     fn resume(&mut self) -> Result<()> {
-        if !self.device.lock().unwrap().device_activated() {
-            return Ok(());
-        }
-
-        // Reregister ioevents for notifies.
         let parent_bus = self.parent_bus().unwrap().upgrade().unwrap();
         PCI_BUS!(parent_bus, locked_bus, pci_bus);
         if let Err(e) = self.base.config.update_bar_mapping(
@@ -1396,6 +1392,11 @@ impl MigrationHook for VirtioPciDevice {
             bail!("Failed to update bar, error is {:?}", e);
         }
 
+        if !self.device.lock().unwrap().device_activated() {
+            return Ok(());
+        }
+
+        // Reregister ioevents for notifies.
         let queue_evts = (*self.notify_eventfds).clone().events;
         if let Some(cb) = self.interrupt_cb.clone() {
             if let Err(e) =

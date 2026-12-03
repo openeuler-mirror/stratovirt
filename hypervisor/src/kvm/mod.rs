@@ -154,8 +154,6 @@ impl HypervisorOps for KvmHypervisor {
     ) -> Result<()> {
         self.arch_init()?;
 
-        sys_mem.set_ioevtfd_enabled(true);
-
         sys_mem
             .register_listener(self.create_memory_listener())
             .with_context(|| "Failed to register hypervisor listener for memory space.")?;
@@ -548,6 +546,11 @@ impl CPUHypervisorOps for KvmCpu {
 
     fn vcpu_init(&self) -> Result<()> {
         self.arch_vcpu_init()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn vcpu_post_init(&self, features: &CPUFeatures) -> Result<()> {
+        self.arch_vcpu_post_init(features)
     }
 
     fn set_boot_config(
