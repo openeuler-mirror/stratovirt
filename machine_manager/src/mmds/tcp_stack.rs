@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use log::warn;
 use util::aio::{get_iov_size, iov_to_buf_direct, Iovec};
@@ -40,6 +41,10 @@ const MAX_CONNECTIONS: usize = 128;
 // or non-UTF-8 request body into the MMDS TCP stack.
 const MAX_HTTP_REQUEST_SIZE: usize = 64 * 1024;
 
+// Minimum idle time before a connection can be evicted when the connection
+// table is full and a new connection needs a slot.
+const EVICTION_THRESHOLD: Duration = Duration::from_secs(10);
+
 // TCP flag bits
 const TCP_FIN: u16 = 0x001;
 const TCP_SYN: u16 = 0x002;
@@ -69,6 +74,8 @@ struct TcpConn {
     rx_buf: Vec<u8>,
     /// Pending response bytes to send.
     tx_buf: Vec<u8>,
+    /// Last time this connection received a valid packet.
+    last_activity: Instant,
     /// Whether we've already queued the FIN.
     fin_sent: bool,
     /// Remote MAC (to swap src/dst in replies).
@@ -104,6 +111,30 @@ impl MmdsTcpStack {
 
     pub fn store(&self) -> &Arc<Mutex<MmdsStore>> {
         &self.mmds
+    }
+
+    fn build_rst(&self, conn: &TcpConn) -> Vec<u8> {
+        build_tcp_packet(
+            &conn.local_mac,
+            &conn.remote_mac,
+            &self.local_ip,
+            &conn.remote_ip,
+            80,
+            conn.remote_port,
+            conn.server_seq,
+            conn.client_seq,
+            TCP_RST | TCP_ACK,
+            &[],
+        )
+    }
+
+    fn find_evictable_connection(&self) -> Option<ConnKey> {
+        let now = Instant::now();
+        self.connections
+            .iter()
+            .filter(|(_, conn)| now.duration_since(conn.last_activity) >= EVICTION_THRESHOLD)
+            .min_by_key(|(_, conn)| conn.last_activity)
+            .map(|(key, _)| *key)
     }
 
     /// Process one inbound packet (full VirtIO packet: VirtioNetHdr + Ethernet + IP + TCP).
@@ -207,13 +238,38 @@ impl MmdsTcpStack {
         let mut out = Vec::new();
 
         if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
-            // Reject new connections when the table is full.
-            if self.connections.len() >= MAX_CONNECTIONS {
-                warn!(
-                    "MMDS: connection table full ({} entries), dropping SYN from {:?}:{}",
-                    MAX_CONNECTIONS, src_ip, src_port
-                );
-                return Ok(out);
+            // When the table is full, try to reclaim one idle connection.
+            // If there is no idle connection to evict, drop the SYN.
+            if self.connections.len() >= MAX_CONNECTIONS && !self.connections.contains_key(&key) {
+                if let Some(victim_key) = self.find_evictable_connection() {
+                    if let Some(conn) = self.connections.get(&victim_key) {
+                        out.push(self.build_rst(conn));
+                    }
+                    self.connections.remove(&victim_key);
+                    warn!(
+                        "MMDS: connection table full, evicting an old idle connection for {:?}:{}",
+                        src_ip, src_port
+                    );
+                } else {
+                    warn!(
+                        "MMDS: connection table full ({} entries), no idle connection to evict, dropping SYN from {:?}:{}",
+                        MAX_CONNECTIONS, src_ip, src_port
+                    );
+                    let rst = build_tcp_packet(
+                        &dst_mac,
+                        &src_mac,
+                        &self.local_ip,
+                        &src_ip,
+                        80,
+                        src_port,
+                        0,
+                        seq.wrapping_add(payload.len() as u32 + 1),
+                        TCP_RST | TCP_ACK,
+                        &[],
+                    );
+                    out.push(rst);
+                    return Ok(out);
+                }
             }
             // New connection: SYN
             let server_isn: u32 = random_isn(&src_ip, src_port, &self.local_ip, 80);
@@ -223,6 +279,7 @@ impl MmdsTcpStack {
                 client_seq: seq.wrapping_add(1),
                 rx_buf: Vec::new(),
                 tx_buf: Vec::new(),
+                last_activity: Instant::now(),
                 fin_sent: false,
                 remote_mac: src_mac,
                 local_mac: dst_mac,
@@ -245,6 +302,7 @@ impl MmdsTcpStack {
             out.push(syn_ack);
             self.connections.insert(key, conn);
         } else if let Some(conn) = self.connections.get_mut(&key) {
+            conn.last_activity = Instant::now();
             match conn.state.clone() {
                 TcpState::SynReceived => {
                     if flags & TCP_ACK != 0 {
