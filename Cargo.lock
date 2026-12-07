@@ -1138,6 +1138,7 @@ version = "2.6.0"
 dependencies = [
  "anyhow",
  "clap",
+ "getrandom 0.2.10",
  "hex",
  "hisysevent",
  "libc",

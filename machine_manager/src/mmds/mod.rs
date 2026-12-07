@@ -7,9 +7,10 @@ pub mod tcp_stack;
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Error, Result};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -76,12 +77,59 @@ impl TokenEntry {
     }
 }
 
+/// Fallback token generator used only when `/dev/urandom` is unavailable.
+///
+/// This is deliberately less strong than the host RNG, but it avoids failing
+/// the guest request entirely.  It mixes wall-clock time, the VMM PID, and an
+/// address-derived ASLR value before a final avalanche pass.
+fn generate_fallback_token() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TOKEN_ID: AtomicU64 = AtomicU64::new(0);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = u128::from(std::process::id());
+    let seq = u128::from(NEXT_TOKEN_ID.fetch_add(1, Ordering::Relaxed));
+    let marker = [0u8; 1];
+    let stack_entropy = (&marker as *const _ as usize) as u128;
+
+    let mut bytes = [0u8; 16];
+    for (i, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+        let mut hasher = DefaultHasher::new();
+        (now, pid, seq, stack_entropy, i as u128).hash(&mut hasher);
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+
+    format!("mmds-token-{}", hex::encode(bytes))
+}
+
+/// Generate a cryptographically random IMDSv2 token using the host OS RNG.
+///
+/// If the OS RNG cannot be read, fall back to a best-effort local
+/// entropy source rather than returning an error to the guest.
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 16];
+    if let Err(e) = getrandom::getrandom(&mut bytes) {
+        warn!(
+            "MMDS: failed to read OS RNG for token, using fallback: {}",
+            e
+        );
+        return generate_fallback_token();
+    }
+
+    format!("mmds-token-{}", hex::encode(bytes))
+}
+
 /// Core MMDS data store.  Holds metadata and manages IMDSv2 tokens.
 pub struct MmdsStore {
     data: MmdsData,
     pub config: MmdsConfig,
     tokens: HashMap<String, TokenEntry>,
-    next_token_id: u64,
 }
 
 impl MmdsStore {
@@ -90,7 +138,6 @@ impl MmdsStore {
             data: MmdsData::default(),
             config: MmdsConfig::default(),
             tokens: HashMap::new(),
-            next_token_id: 0,
         }
     }
 
@@ -135,8 +182,7 @@ impl MmdsStore {
         // Purge expired tokens periodically.
         self.tokens.retain(|_, e| !e.is_expired());
 
-        let token = format!("mmds-token-{:016x}", self.next_token_id);
-        self.next_token_id += 1;
+        let token = generate_random_token();
 
         let expires_at = if ttl_seconds == 0 {
             // Zero TTL → instantly expired; store with past instant.
