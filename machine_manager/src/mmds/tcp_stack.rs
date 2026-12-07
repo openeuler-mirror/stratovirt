@@ -154,6 +154,12 @@ impl MmdsTcpStack {
             return Ok(Vec::new());
         }
         let ip_total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        if ip_total_len < ihl {
+            return Err(format!(
+                "invalid IP total length: {} bytes, IHL is {} bytes",
+                ip_total_len, ihl
+            ));
+        }
         if ip.len() < ip_total_len {
             return Err(format!(
                 "truncated IP packet: buffer {} bytes, ip_total_len field says {}",
