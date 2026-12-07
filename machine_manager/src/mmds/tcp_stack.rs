@@ -35,6 +35,11 @@ const MMDS_MAC: [u8; 6] = [0xfe, 0x12, 0x34, 0x56, 0x78, 0x9a];
 // Prevents unbounded memory growth from guests that open connections without closing them.
 const MAX_CONNECTIONS: usize = 128;
 
+// Maximum accumulated HTTP request size per MMDS connection.
+// Prevents a guest from exhausting host memory by streaming an unterminated
+// or non-UTF-8 request body into the MMDS TCP stack.
+const MAX_HTTP_REQUEST_SIZE: usize = 64 * 1024;
+
 // TCP flag bits
 const TCP_FIN: u16 = 0x001;
 const TCP_SYN: u16 = 0x002;
@@ -248,6 +253,29 @@ impl MmdsTcpStack {
                 }
                 TcpState::Established => {
                     if !payload.is_empty() {
+                        if conn.rx_buf.len().saturating_add(payload.len()) > MAX_HTTP_REQUEST_SIZE {
+                            warn!(
+                                "MMDS: request exceeds {} bytes, resetting connection from {:?}:{}",
+                                MAX_HTTP_REQUEST_SIZE, src_ip, src_port
+                            );
+
+                            let rst = build_tcp_packet(
+                                &conn.local_mac,
+                                &conn.remote_mac,
+                                &self.local_ip,
+                                &conn.remote_ip,
+                                80,
+                                conn.remote_port,
+                                ack,
+                                seq.wrapping_add(payload.len() as u32),
+                                TCP_RST | TCP_ACK,
+                                &[],
+                            );
+                            out.push(rst);
+                            self.connections.remove(&key);
+                            return Ok(out);
+                        }
+
                         conn.client_seq = conn.client_seq.wrapping_add(payload.len() as u32);
                         conn.rx_buf.extend_from_slice(payload);
                         // ACK the data
