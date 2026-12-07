@@ -74,4 +74,6 @@ pub enum VirtioError {
     DevStatErr(u32),
     #[error("Unsupported mmio register at offset 0x{0:x}.")]
     MmioRegErr(u64),
+    #[error("Invalid migration state: {0}")]
+    InvalidMigrationState(String),
 }

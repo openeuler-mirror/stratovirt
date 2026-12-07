@@ -472,7 +472,16 @@ impl VirtioPciDevice {
                 );
             }
 
-            let queue = Queue::new(*q_config, queue_type).unwrap();
+            let queue = match Queue::new(*q_config, queue_type) {
+                Ok(queue) => queue,
+                Err(e) => {
+                    error!(
+                        "Failed to prepare device {}: invalid queue config, error is {:?}",
+                        self.base.base.id, e
+                    );
+                    return false;
+                }
+            };
             if q_config.ready && !queue.is_valid(&self.sys_mem) {
                 error!(
                     "Failed to prepare device {}: Invalid queue",
@@ -1358,19 +1367,24 @@ impl StateTransfer for VirtioPciDevice {
         let virito_pci_state: VirtioPciState = serde_json::from_slice(state)
             .with_context(|| migration::error::MigrationError::FromBytesError("PCI_DEVICE"))?;
 
+        // Restore the fallible virtio base state first, and commit the pci
+        // state only after it succeeds.
+        let mut locked_device = self.device.lock().unwrap();
+        locked_device
+            .virtio_base_mut()
+            .set_state(
+                &virito_pci_state.virtio_base,
+                self.sys_mem.clone(),
+                self.interrupt_cb.clone().unwrap(),
+            )
+            .with_context(|| "Failed to restore virtio base state")?;
+        drop(locked_device);
+
         self.dev_id
             .store(virito_pci_state.dev_id, Ordering::Release);
 
         // Set virtio pci config state.
         self.base.set_pci_state(&virito_pci_state.pci_state);
-
-        // Set virtio pci common config state.
-        let mut locked_device = self.device.lock().unwrap();
-        locked_device.virtio_base_mut().set_state(
-            &virito_pci_state.virtio_base,
-            self.sys_mem.clone(),
-            self.interrupt_cb.clone().unwrap(),
-        );
 
         Ok(())
     }
