@@ -984,6 +984,15 @@ impl UsbDevice for UsbUas {
                 let iu_len = min(iov_size, size_of::<UasIU>());
                 locked_packet.transfer_packet(iu.as_mut_bytes(), iu_len);
                 let stream = u16::from_be(iu.header.tag) as usize;
+                if stream > UAS_MAX_STREAMS {
+                    warn!(
+                        "UAS {} device invalid tag {} in command IU.",
+                        self.device_id(),
+                        stream
+                    );
+                    packet.lock().unwrap().status = UsbPacketStatus::Stall;
+                    return;
+                }
 
                 if self.commands[stream].is_some() {
                     warn!(
