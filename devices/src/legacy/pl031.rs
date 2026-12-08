@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use byteorder::{ByteOrder, LittleEndian};
 
 use super::error::LegacyError;
 use crate::sysbus::{SysBus, SysBusDevBase, SysBusDevOps, SysBusDevType};
@@ -29,7 +28,7 @@ use migration_derive::{ByteCode, Desc};
 use util::byte_code::ByteCode;
 use util::gen_base_func;
 use util::loop_context::create_new_eventfd;
-use util::num_ops::write_data_u32;
+use util::num_ops::{read_data_u32, write_data_u32};
 
 /// Registers for pl031 from ARM PrimeCell Real Time Clock Technical Reference Manual.
 /// Data Register.
@@ -155,7 +154,10 @@ impl SysBusDevOps for PL031 {
 
     /// Write data to registers by guest.
     fn write(&mut self, data: &[u8], _base: GuestAddress, offset: u64) -> bool {
-        let value = LittleEndian::read_u32(data);
+        let mut value = 0;
+        if !read_data_u32(data, &mut value) {
+            return false;
+        }
         trace::pl031_write(offset, value);
 
         match offset {
@@ -221,6 +223,8 @@ impl MigrationHook for PL031 {}
 
 #[cfg(test)]
 mod test {
+    use byteorder::{ByteOrder, LittleEndian};
+
     use super::*;
     use crate::sysbus::sysbus_init;
     use util::time::mktime64;
