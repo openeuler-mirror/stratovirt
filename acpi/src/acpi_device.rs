@@ -49,6 +49,7 @@ impl AcpiPMTimer {
                 "PM Timer read: invalid data length {}, required length is 4",
                 data.len()
             );
+            return false;
         }
         let now = Instant::now();
         let time_nanos = now.duration_since(self.start).as_nanos();
