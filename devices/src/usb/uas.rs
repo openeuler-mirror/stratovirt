@@ -72,7 +72,7 @@ const UAS_IU_ID_TASK_MGMT: u8 = 0x05;
 const UAS_RC_TMF_COMPLETE: u8 = 0x00;
 const _UAS_RC_INVALID_IU: u8 = 0x02;
 const UAS_RC_TMF_NOT_SUPPORTED: u8 = 0x04;
-const _UAS_RC_TMF_FAILED: u8 = 0x05;
+const UAS_RC_TMF_FAILED: u8 = 0x05;
 const _UAS_RC_TMF_SUCCEEDED: u8 = 0x08;
 const _UAS_RC_INCORRECT_LUN: u8 = 0x09;
 const _UAS_RC_OVERLAPPED_TAG: u8 = 0x0A;
@@ -695,6 +695,17 @@ impl UsbUas {
             UAS_TMF_ABORT_TASK => {
                 // SAFETY: IU is guaranteed to be of type task management.
                 let task_tag = unsafe { iu.body.task_management.task_tag } as usize;
+
+                if task_tag > UAS_MAX_STREAMS {
+                    Self::fill_response(
+                        &mut uas_request.status.lock().unwrap(),
+                        tag,
+                        UAS_RC_TMF_FAILED,
+                    );
+                    uas_request.complete();
+                    bail!("invalid task_tag {}", task_tag);
+                }
+
                 self.commands[task_tag] = None;
                 self.statuses[task_tag] = None;
                 self.data[task_tag] = None;
