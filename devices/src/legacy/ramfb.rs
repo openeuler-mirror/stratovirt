@@ -110,10 +110,11 @@ impl RamfbState {
     ) {
         if width < 16 || height < 16 || width > WIDTH_MAX || height > HEIGHT_MAX {
             error!("The resolution: {}x{} is unsupported.", width, height);
+            return;
         }
 
+        let linesize = width * u32::from(pixman_format_bpp(format as u32)) / BYTES_PER_PIXELS;
         if stride == 0 {
-            let linesize = width * u32::from(pixman_format_bpp(format as u32)) / BYTES_PER_PIXELS;
             stride = linesize;
         }
 
@@ -122,7 +123,7 @@ impl RamfbState {
             .addr_cache_init(GuestAddress(addr), AddressAttr::Ram)
         {
             Some((hva, len)) => {
-                let sf_len = u64::from(stride) * u64::from(height);
+                let sf_len = u64::from(stride) * u64::from(height - 1) + u64::from(linesize);
                 if len < sf_len {
                     error!("Insufficient contiguous memory length");
                     return;
