@@ -983,6 +983,18 @@ impl UsbDevice for UsbUas {
                 let iov_size = locked_packet.get_iovecs_size() as usize;
                 let iu_len = min(iov_size, size_of::<UasIU>());
                 locked_packet.transfer_packet(iu.as_mut_bytes(), iu_len);
+                drop(locked_packet);
+
+                if !matches!(iu.header.id, UAS_IU_ID_COMMAND | UAS_IU_ID_TASK_MGMT) {
+                    warn!(
+                        "UAS {} device unknown command IU id {}.",
+                        self.device_id(),
+                        iu.header.id
+                    );
+                    packet.lock().unwrap().status = UsbPacketStatus::Stall;
+                    return;
+                }
+
                 let stream = u16::from_be(iu.header.tag) as usize;
                 if stream > UAS_MAX_STREAMS {
                     warn!(
