@@ -135,8 +135,13 @@ impl Socket {
     }
 
     /// Accept stream and bind to Socket.
-    pub fn accept(&mut self) {
-        self.bind_stream(self.listener.accept().unwrap());
+    pub fn accept(&mut self) -> Result<()> {
+        let stream = self
+            .listener
+            .accept()
+            .with_context(|| "Failed to accept QMP connection")?;
+        self.bind_stream(stream);
+        Ok(())
     }
 
     /// Bind `Socket` with a `SocketStream`.
@@ -205,7 +210,10 @@ impl Socket {
         let shared_leak_bucket = leak_bucket.clone();
         let leak_bucket_fd = leak_bucket.lock().unwrap().as_raw_fd();
 
-        self.accept();
+        if let Err(e) = self.accept() {
+            error!("Failed to accept QMP connection: {:?}", e);
+            return notifiers;
+        }
         QmpChannel::bind_writer(SocketRWHandler::new(self.get_stream_fd()));
         if let Err(e) = self.send_response(true) {
             error!("{:?}", e);
@@ -757,7 +765,7 @@ mod tests {
 
         // 4.Accept and reconnect a new UnixStream
         let _new_client = UnixStream::connect("test_04.sock");
-        socket.accept();
+        socket.accept().unwrap();
         assert!(socket.is_connected());
 
         // After test. Environment Recover
