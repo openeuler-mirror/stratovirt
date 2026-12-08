@@ -262,7 +262,9 @@ impl RootPort {
         let size = data.len();
         let cap_offset = self.base.config.pci_express_cap_offset;
         // SAFETY: Checked in write_config.
-        if !ranges_overlap(offset, size, (cap_offset + PCI_EXP_SLTSTA) as usize, 2).unwrap() {
+        if !ranges_overlap(offset, size, (cap_offset + PCI_EXP_SLTSTA) as usize, 2).unwrap()
+            || size < 2
+        {
             return;
         }
 
@@ -271,7 +273,7 @@ impl RootPort {
             (cap_offset + PCI_EXP_SLTSTA) as usize,
         )
         .unwrap();
-        let val: u16 = u16::from(data[0]) + (u16::from(data[1]) << 8);
+        let val = le_read_u16(data, 0).unwrap();
         if (val & !old_status & PCI_EXP_SLOTSTA_EVENTS) != 0 {
             let tmpstat =
                 (status & !PCI_EXP_SLOTSTA_EVENTS) | (old_status & PCI_EXP_SLOTSTA_EVENTS);
@@ -519,7 +521,7 @@ impl PciDevOps for RootPort {
         )
         .unwrap();
         let exp_slot_status = (cap_offset + PCI_EXP_SLTSTA) as usize;
-        if ranges_overlap(offset, size, exp_slot_status, 2).unwrap() {
+        if ranges_overlap(offset, size, exp_slot_status, 2).unwrap() && size >= 2 {
             let new_status = le_read_u16(data, 0).unwrap();
             if new_status & !old_status & PCI_EXP_SLOTSTA_EVENTS != 0 {
                 status = (status & !PCI_EXP_SLOTSTA_EVENTS) | (old_status & PCI_EXP_SLOTSTA_EVENTS);
