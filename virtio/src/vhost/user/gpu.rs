@@ -74,6 +74,8 @@ const VHOST_USER_GPU_MSG_FLAG_REPLY: u32 = 0x4;
 const VHOST_USER_GPU_PROTOCOL_F_EDID: u32 = 0;
 const VHOST_USER_GPU_PROTOCOL_F_DMABUF2: u32 = 1;
 const VHOST_USER_GPU_CURSOR_SIZE: usize = 64;
+/// The maximum size of a vhost-user-gpu message payload.
+const VHOST_USER_GPU_MAS_MAX_SIZE: usize = 256 * 1024 * 1024;
 
 static LOG_ONCE: Once = Once::new();
 
@@ -470,7 +472,7 @@ pub const VHOST_USER_GPU_DMABUF_UPDATE: u32 = 10;
 pub const VHOST_USER_GPU_GET_EDID: u32 = 11;
 pub const VHOST_USER_GPU_DMABUF_SCANOUT2: u32 = 12;
 
-pub fn vhost_user_gpu_get_request_type_string(request: u32) -> &'static str {
+fn vhost_user_gpu_get_request_type_string(request: u32) -> &'static str {
     match request {
         VHOST_USER_GPU_GET_PROTOCOL_FEATURES => "VHOST_USER_GPU_GET_PROTOCOL_FEATURES",
         VHOST_USER_GPU_SET_PROTOCOL_FEATURES => "VHOST_USER_GPU_SET_PROTOCOL_FEATURES",
@@ -569,7 +571,7 @@ impl VhostUserGpuProcessor {
             enable_output_bitmask: 1,
             output_states,
             scanouts,
-            ram: vec![0; 256 * 1024 * 1024],
+            ram: vec![0; VHOST_USER_GPU_MAS_MAX_SIZE],
         }
     }
 
@@ -587,6 +589,11 @@ impl VhostUserGpuProcessor {
         if bytes != hdr_len {
             bail! {"recv_header fail. expect len {}, recv len {}",hdr_len, bytes };
         }
+
+        if hdr.size as usize > VHOST_USER_GPU_MAS_MAX_SIZE {
+            bail!("recv_header fail. invalid message size {}", hdr.size);
+        }
+
         let files = match fds {
             0 => None,
             n => {

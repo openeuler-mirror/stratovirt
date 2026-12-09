@@ -14,7 +14,7 @@ use std::os::unix::prelude::{AsRawFd, RawFd};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use log::error;
 
 use super::error::LegacyError;
@@ -468,8 +468,17 @@ impl StateTransfer for PL011 {
     }
 
     fn set_state_mut(&mut self, state: &[u8], _version: u32) -> Result<()> {
-        self.state = PL011State::from_bytes(state)
+        let state = PL011State::from_bytes(state)
             .with_context(|| MigrationError::FromBytesError("PL011"))?;
+
+        if state.read_pos >= PL011_FIFO_SIZE as u32 || state.read_count > PL011_FIFO_SIZE as u32 {
+            bail!(
+                "PL011 state read_pos: {} or read_count: {} is invalid",
+                state.read_pos,
+                state.read_count
+            );
+        }
+        self.state = state;
 
         let _ = self.tx_ready_evt.write(1); // signal resume TX, if it was paused
         self.unpause_rx();

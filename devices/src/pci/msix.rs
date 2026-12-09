@@ -319,6 +319,7 @@ impl Msix {
                 .checked_add(data.len())
                 .filter(|&sum| sum <= cloned_msix.lock().unwrap().table.len())
                 .is_none()
+                || data.len() != 4
             {
                 error!(
                     "It's forbidden to write out of the msix table(size: {}), with offset of {} and size of {}",

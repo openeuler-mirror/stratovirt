@@ -716,7 +716,16 @@ fn get_socket_notifier(chardev: Arc<Mutex<Chardev>>) -> Option<EventNotifier> {
     let event_handler: Rc<NotifierCallback> = Rc::new(move |_, _| {
         let mut locked_chardev = cloned_chardev.lock().unwrap();
 
-        let stream = locked_chardev.listener.as_ref().unwrap().accept().unwrap();
+        let stream = match locked_chardev.listener.as_ref().unwrap().accept() {
+            Ok(stream) => stream,
+            Err(e) => {
+                error!(
+                    "Failed to accept chardev '{}' connection: {:?}",
+                    locked_chardev.id, e
+                );
+                return None;
+            }
+        };
         let connection_info = stream.link_description();
         info!(
             "Chardev \'{}\' event, connection opened: {}",
