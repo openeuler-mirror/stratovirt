@@ -93,9 +93,11 @@ impl Ctl {
         let start_id = u32::from_le(req.start_id);
         let count = u32::from_le(req.count);
         let size = u32::from_le(req.size);
+        let end_id = start_id.saturating_add(count);
         let len = count.saturating_mul(size) as usize;
 
-        if len > size_of::<CtlInfo>() * VIRTIO_SND_CTL_DEFAULT as usize
+        if end_id > VIRTIO_SND_CTL_DEFAULT
+            || len > size_of::<CtlInfo>() * VIRTIO_SND_CTL_DEFAULT as usize
             || !len.is_multiple_of(size_of::<CtlInfo>())
         {
             error!("invalid ctl query info: {:?}", req);
@@ -103,7 +105,7 @@ impl Ctl {
         }
 
         let mut buf = vec![0u8; len];
-        for i in start_id..(start_id + count) {
+        for i in start_id..end_id {
             let info = match self.do_ctl_info(i) {
                 Ok(info) => info,
                 Err(e) => {
@@ -122,7 +124,7 @@ impl Ctl {
                 return (VIRTIO_SND_S_BAD_MSG, 0);
             }
 
-            let l = (i * size) as usize;
+            let l = ((i - start_id) * size) as usize;
             let r = l + info_bytes.len();
             buf[l..r].copy_from_slice(&info_bytes);
         }
