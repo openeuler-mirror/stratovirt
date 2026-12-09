@@ -77,6 +77,7 @@ const HANDLE_TIMEOUT_MS: u64 = 2;
 const USB_HOST_BUFFER_LEN: usize = 12 * 1024;
 const USBHOST_ADDR_MAX: i64 = 127;
 const USBHOST_DEV_MEM_SIZE: usize = 1 << 20;
+const USBHOST_XFER_SIZE_LIMIT: u64 = 1 << 24;
 
 pub const USBHOST_ADD_RESP: u32 = 0;
 
@@ -134,9 +135,16 @@ impl UsbHostRequest {
         }
     }
 
-    pub fn setup_data_buffer(&mut self, dev_mem: &Option<Arc<UsbDevMem>>) {
+    pub fn setup_data_buffer(&mut self, dev_mem: &Option<Arc<UsbDevMem>>) -> Result<()> {
         let mut locked_packet = self.packet.lock().unwrap();
         let size = locked_packet.get_iovecs_size();
+        if size > USBHOST_XFER_SIZE_LIMIT {
+            bail!(
+                "Transfer size {} exceeds the limit {}",
+                size,
+                USBHOST_XFER_SIZE_LIMIT
+            );
+        }
         let data_buffer;
 
         match dev_mem {
@@ -147,7 +155,12 @@ impl UsbHostRequest {
                 data_buffer = unsafe { std::slice::from_raw_parts_mut(mem.as_mut_ptr(), mem.len) };
             }
             _ => {
-                self.buffer = Some(vec![0; size as usize]);
+                let mut buffer = Vec::new();
+                if buffer.try_reserve_exact(size as usize).is_err() {
+                    bail!("Failed to reserve {} bytes for usb host transfer", size);
+                }
+                buffer.resize(size as usize, 0);
+                self.buffer = Some(buffer);
                 data_buffer = self.buffer.as_mut().unwrap().as_mut();
             }
         }
@@ -155,6 +168,7 @@ impl UsbHostRequest {
         if locked_packet.pid as u8 == USB_TOKEN_OUT {
             locked_packet.transfer_packet(data_buffer, size as usize);
         }
+        Ok(())
     }
 
     pub fn setup_ctrl_buffer(&mut self, data_buf: &[u8], device_req: &UsbDeviceRequest) {
@@ -1671,7 +1685,20 @@ impl UsbDevice for UsbHost {
                     host_transfer,
                     false,
                 )));
-                node.value.setup_data_buffer(&self.devmem);
+                if let Err(e) = node.value.setup_data_buffer(&self.devmem) {
+                    free_host_transfer(host_transfer);
+                    error!("Failed to setup bulk data buffer, err {:?}", e);
+                    let mut locked_packet = packet.lock().unwrap();
+                    locked_packet.status = UsbPacketStatus::IoError;
+                    trace::usb_host_req_complete(
+                        self.config.hostbus,
+                        self.config.hostaddr,
+                        &*locked_packet as *const UsbPacket as u64,
+                        &locked_packet.status,
+                        locked_packet.actual_length as usize,
+                    );
+                    return;
+                }
 
                 if packet.lock().unwrap().pid as u8 != USB_TOKEN_OUT {
                     ep_number |= USB_DIRECTION_DEVICE_TO_HOST;
@@ -1696,7 +1723,20 @@ impl UsbDevice for UsbHost {
                     host_transfer,
                     false,
                 )));
-                node.value.setup_data_buffer(&self.devmem);
+                if let Err(e) = node.value.setup_data_buffer(&self.devmem) {
+                    free_host_transfer(host_transfer);
+                    error!("Failed to setup interrupt data buffer, err {:?}", e);
+                    let mut locked_packet = packet.lock().unwrap();
+                    locked_packet.status = UsbPacketStatus::IoError;
+                    trace::usb_host_req_complete(
+                        self.config.hostbus,
+                        self.config.hostaddr,
+                        &*locked_packet as *const UsbPacket as u64,
+                        &locked_packet.status,
+                        locked_packet.actual_length as usize,
+                    );
+                    return;
+                }
 
                 if packet.lock().unwrap().pid as u8 != USB_TOKEN_OUT {
                     ep_number |= USB_DIRECTION_DEVICE_TO_HOST;
