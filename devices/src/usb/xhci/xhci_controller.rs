@@ -389,7 +389,12 @@ impl XhciEpContext {
         let dequeue: DmaAddr = addr64_from_u32(ctx.deq_lo & !0xf, ctx.deq_hi);
         self.ep_type = ((ctx.ep_info2 >> EP_TYPE_SHIFT) & EP_TYPE_MASK).into();
         *self.output_ctx_addr.lock().unwrap() = GuestAddress(output_ctx);
-        self.max_pstreams = (ctx.ep_info >> EP_CTX_MAX_PSTREAMS_SHIFT) & EP_CTX_MAX_PSTREAMS_MASK;
+        // The stream array is allocated according to this guest supplied value, so bound it by the
+        // primary stream array size advertised to the guest.
+        self.max_pstreams = std::cmp::min(
+            (ctx.ep_info >> EP_CTX_MAX_PSTREAMS_SHIFT) & EP_CTX_MAX_PSTREAMS_MASK,
+            XHCI_MAX_STREAMS_EXP,
+        );
         self.lsa = ((ctx.ep_info >> EP_CTX_LSA_SHIFT) & EP_CTX_LSA_MASK) != 0;
         self.interval = 1 << ((ctx.ep_info >> EP_CTX_INTERVAL_SHIFT) & EP_CTX_INTERVAL_MASK);
 
@@ -1635,6 +1640,12 @@ impl XhciDevice {
             error!("No device found in usb port.");
             return Ok(TRBCCode::UsbTransactionError);
         };
+
+        // Reject an invalid endpoint context before the device and the slot are modified.
+        let ccode = self.check_input_ep_streams(ictx, 1)?;
+        if ccode != TRBCCode::Success {
+            return Ok(ccode);
+        }
         let ctx_addr = self.get_device_context_addr(slot_id)?;
         let mut octx = 0;
         dma_read_u64(&self.mem_space, GuestAddress(ctx_addr), &mut octx)?;
@@ -1681,6 +1692,28 @@ impl XhciDevice {
             // The Slot Context(Add Context flag0 (A0)) and Default Endpoint Control
             // (Add Context flag1 (A1)) shall be valid. Others shall be ignored.
             error!("Invalid input context: {:?}", ictl_ctx);
+            return Ok(TRBCCode::ParameterError);
+        }
+        Ok(TRBCCode::Success)
+    }
+
+    /// Check the max primary streams of an input endpoint context. The stream array of an endpoint
+    /// is allocated according to this guest supplied value, so it must not exceed the primary
+    /// stream array size advertised to the guest.
+    fn check_input_ep_streams(&self, input_ctx: DmaAddr, ep_id: u32) -> Result<TRBCCode> {
+        let entry_offset = u64::from(ep_id - 1) * EP_INPUT_CTX_ENTRY_SIZE;
+        let mut ep_ctx = XhciEpCtx::default();
+        dma_read_u32(
+            &self.mem_space,
+            GuestAddress(input_ctx + EP_INPUT_CTX_OFFSET + entry_offset),
+            ep_ctx.as_mut_dwords(),
+        )?;
+        let max_pstreams = (ep_ctx.ep_info >> EP_CTX_MAX_PSTREAMS_SHIFT) & EP_CTX_MAX_PSTREAMS_MASK;
+        if max_pstreams > XHCI_MAX_STREAMS_EXP {
+            error!(
+                "Max primary streams {} of input endpoint context {} exceeds the limit {}",
+                max_pstreams, ep_id, XHCI_MAX_STREAMS_EXP
+            );
             return Ok(TRBCCode::ParameterError);
         }
         Ok(TRBCCode::Success)
@@ -1778,6 +1811,14 @@ impl XhciDevice {
         if ictl_ctx.drop_flags & 0x3 != 0x0 || ictl_ctx.add_flags & 0x3 != 0x1 {
             error!("Invalid control context {:?}", ictl_ctx);
             return Ok(TRBCCode::TrbError);
+        }
+        for i in 2..32 {
+            if ictl_ctx.add_flags & (1 << i) == 1 << i {
+                let ccode = self.check_input_ep_streams(ictx, i)?;
+                if ccode != TRBCCode::Success {
+                    return Ok(ccode);
+                }
+            }
         }
         self.free_slot_streams(slot_id, ictl_ctx.add_flags | ictl_ctx.drop_flags)?;
         let octx = self.slots[(slot_id - 1) as usize].slot_ctx_addr;
