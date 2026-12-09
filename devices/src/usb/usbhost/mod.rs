@@ -979,7 +979,7 @@ impl UsbHost {
         trace::usb_host_set_interface(self.config.hostbus, self.config.hostaddr, iface, alt);
         self.clear_iso_queues();
 
-        if iface > USB_MAX_INTERFACES as u16 {
+        if iface >= USB_MAX_INTERFACES as u16 {
             packet.status = UsbPacketStatus::Stall;
             return;
         }
