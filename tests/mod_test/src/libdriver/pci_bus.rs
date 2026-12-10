@@ -46,6 +46,7 @@ pub trait PciBusOps {
 #[allow(unused)]
 pub struct TestPciBus {
     pub mmio_alloc_ptr: u64,
+    /// Upper bound (exclusive) of the PCIe MMIO window.
     pub mmio_limit: u64,
     pub ecam_alloc_ptr: u64,
     not_hotpluggable: bool,
@@ -56,7 +57,7 @@ impl TestPciBus {
     pub fn new(test_state: Rc<RefCell<TestState>>) -> Self {
         Self {
             mmio_alloc_ptr: PCIE_MMIO_BASE,
-            mmio_limit: PCIE_MMIO_SIZE,
+            mmio_limit: PCIE_MMIO_BASE + PCIE_MMIO_SIZE,
             ecam_alloc_ptr: PCIE_ECAM_BASE,
             not_hotpluggable: false,
             test_state,
