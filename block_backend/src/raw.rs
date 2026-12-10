@@ -66,6 +66,10 @@ impl<T: Clone + 'static> RawDriver<T> {
         if align_buf.is_null() {
             bail!("Failed to alloc memory for write.");
         }
+        // The memory from memalign() is uninitialized; zero it so the first
+        // block never contains stale heap data.
+        // SAFETY: align_buf is valid for `write_size` bytes.
+        unsafe { libc::memset(align_buf, 0, write_size as usize) };
 
         // SAFETY: align_buf (sized `write_size`) is allocated successfully in `libc::memalign()`.
         let ret = unsafe { raw_write(&self.driver.file, align_buf as u64, write_size as usize, 0) };
