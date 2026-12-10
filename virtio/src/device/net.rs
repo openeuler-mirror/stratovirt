@@ -88,6 +88,8 @@ const CTRL_MAX_VLAN: u16 = 1 << 12;
 const MAX_MAC_ADDR_NUM: usize = 0xff;
 /// The header length of virtio net packet.
 const NET_HDR_LENGTH: usize = mem::size_of::<VirtioNetHdr>();
+/// Maximum MMDS packet size: virtio net header + Ethernet header + max IPv4 packet.
+const MAX_MMDS_PACKET_LEN: usize = NET_HDR_LENGTH + ETHERNET_HDR_LENGTH + u16::MAX as usize;
 /// The length of vlan tag.
 const VLAN_TAG_LENGTH: usize = 4;
 /// The offset of vlan tpid for 802.1Q tag.
@@ -911,6 +913,22 @@ impl<T: Macnat + 'static> NetIoQueue<T> {
                     if is_mmds {
                         // Full copy only for confirmed MMDS packets.
                         let pkt_len: usize = iovecs.iter().map(|iov| iov.iov_len as usize).sum();
+                        if pkt_len > MAX_MMDS_PACKET_LEN {
+                            warn!(
+                                "MMDS: packet length {} exceeds limit {}, dropping",
+                                pkt_len, MAX_MMDS_PACKET_LEN
+                            );
+                            drop(mmds_guard);
+                            self.complete_elem(&mut queue, elem.index, 0)?;
+                            tx_packets += 1;
+                            if tx_packets >= self.queue_size {
+                                self.tx.queue_evt.write(1).with_context(|| {
+                                    "Failed to trigger tx queue event".to_string()
+                                })?;
+                                break;
+                            }
+                            continue;
+                        }
                         let mut pkt_buf = vec![0u8; pkt_len];
                         let mut pos = 0usize;
                         for iov in &iovecs {
