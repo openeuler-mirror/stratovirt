@@ -694,7 +694,8 @@ impl UsbUas {
         match tmf {
             UAS_TMF_ABORT_TASK => {
                 // SAFETY: IU is guaranteed to be of type task management.
-                let task_tag = unsafe { iu.body.task_management.task_tag } as usize;
+                let task_tag =
+                    usize::from(u16::from_be(unsafe { iu.body.task_management.task_tag }));
 
                 if task_tag > UAS_MAX_STREAMS {
                     Self::fill_response(
@@ -706,9 +707,10 @@ impl UsbUas {
                     bail!("invalid task_tag {}", task_tag);
                 }
 
+                // Only the command which has not started is dropped. The status and data packets
+                // which arrived before it are left queued, they are used by the next command on
+                // the stream.
                 self.commands[task_tag] = None;
-                self.statuses[task_tag] = None;
-                self.data[task_tag] = None;
                 trace::usb_uas_tmf_abort_task(self.device_id(), task_tag);
                 Self::fill_response(
                     &mut uas_request.status.lock().unwrap(),
