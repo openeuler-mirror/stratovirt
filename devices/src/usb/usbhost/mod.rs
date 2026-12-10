@@ -711,8 +711,10 @@ impl UsbHost {
 
         let num_interface = match self.libdev.as_ref().unwrap().active_config_descriptor() {
             Ok(conf) => {
-                self.ifs_num = conf.num_interfaces();
-                conf.num_interfaces()
+                // The interfaces of the device are tracked in arrays of USB_MAX_INTERFACES
+                // entries, so interfaces beyond that are ignored.
+                self.ifs_num = std::cmp::min(conf.num_interfaces(), USB_MAX_INTERFACES as u8);
+                self.ifs_num
             }
             Err(e) => {
                 warn!(
@@ -785,7 +787,18 @@ impl UsbHost {
             if intf_desc.is_none() {
                 continue;
             }
-            let alt = self.base.altsetting[intf_desc.as_ref().unwrap().interface_number() as usize];
+            // The interface number comes from the descriptor of the host device and is used as
+            // an index into arrays of USB_MAX_INTERFACES entries, so ignore interfaces beyond
+            // that.
+            let iface_num = intf_desc.as_ref().unwrap().interface_number();
+            if u32::from(iface_num) >= USB_MAX_INTERFACES {
+                error!(
+                    "Interface number {} of the host device exceeds the limit {}",
+                    iface_num, USB_MAX_INTERFACES
+                );
+                continue;
+            }
+            let alt = self.base.altsetting[iface_num as usize];
             if alt != 0 {
                 if alt >= intf.descriptors().count() as u32 {
                     error!(
@@ -849,7 +862,12 @@ impl UsbHost {
                 usb_ep.halted = false;
 
                 if let Some(extra) = ep.extra() {
-                    if extra[1] == USB_DT_ENDPOINT_COMPANION && extra[0] == USB_DT_SS_EP_COMP_SIZE {
+                    // The extra data comes from the host device. The fourth byte is read when
+                    // it holds an endpoint companion descriptor, so it must be long enough.
+                    if extra.len() >= 4
+                        && extra[1] == USB_DT_ENDPOINT_COMPANION
+                        && extra[0] == USB_DT_SS_EP_COMP_SIZE
+                    {
                         usb_ep.set_max_streams(extra[3]);
                     }
                 }
