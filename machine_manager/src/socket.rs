@@ -294,8 +294,16 @@ impl Read for SocketRWHandler {
         let start = self.pos;
         self.read_fd()?;
 
-        buf[0..self.pos - start].copy_from_slice(&self.buf[start..self.pos]);
-        Ok(self.pos - start)
+        let count = self.pos - start;
+        if count > buf.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("buf: {} not enough for read data: {}", buf.len(), count),
+            ));
+        }
+
+        buf[0..count].copy_from_slice(&self.buf[start..self.pos]);
+        Ok(count)
     }
 }
 
