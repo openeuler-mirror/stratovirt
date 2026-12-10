@@ -177,6 +177,9 @@ impl SocketRWHandler {
                     return Err(ErrorKind::InvalidInput.into());
                 }
             }
+            if self.buf.len() > MAX_SOCKET_MSG_LENGTH {
+                return Err(ErrorKind::InvalidData.into());
+            }
         }
         Ok(())
     }
