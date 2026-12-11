@@ -152,7 +152,10 @@ pub fn load_elf_kernel(
     for ph in &ep_hdrs {
         let ph_offset = ph.p_offset;
         let ph_size = ph.p_filesz;
-        if ph_offset + ph_size > kernel_length {
+        if ph_offset
+            .checked_add(ph_size)
+            .is_none_or(|segment_end| segment_end > kernel_length)
+        {
             bail!(
                 "ELF program header overflows: offset 0x{:x}, size 0x{:x}, ELF file size 0x{:x}",
                 ph_offset,
@@ -221,17 +224,19 @@ pub fn load_elf_kernel(
 
     let pvh_start_addr = pvh_start_addr
         .with_context(|| "No Note header contains PVH entry info in ELF kernel image.")?;
+    let kernel_size = addr_max
+        .checked_sub(addr_low)
+        .context("ELF kernel image has no PT_LOAD segments")?;
+    let kernel_entry = u32::try_from(pvh_start_addr).context("ELF PVH entry exceeds 32 bits")?;
+    let kernel_addr = u32::try_from(addr_low).context("ELF kernel load address exceeds 32 bits")?;
+    let kernel_size =
+        u32::try_from(kernel_size).context("ELF kernel address span exceeds 32 bits")?;
+
     fwcfg.add_data_entry(
         FwCfgEntryType::KernelEntry,
-        (pvh_start_addr as u32).as_bytes().to_vec(),
+        kernel_entry.as_bytes().to_vec(),
     )?;
-    fwcfg.add_data_entry(
-        FwCfgEntryType::KernelAddr,
-        (addr_low as u32).as_bytes().to_vec(),
-    )?;
-    fwcfg.add_data_entry(
-        FwCfgEntryType::KernelSize,
-        (addr_max as u32 - addr_low as u32).as_bytes().to_vec(),
-    )?;
+    fwcfg.add_data_entry(FwCfgEntryType::KernelAddr, kernel_addr.as_bytes().to_vec())?;
+    fwcfg.add_data_entry(FwCfgEntryType::KernelSize, kernel_size.as_bytes().to_vec())?;
     Ok(())
 }
