@@ -357,7 +357,14 @@ impl PvPanicState {
 
             let mut_file = self.dump_file.as_mut().unwrap();
 
-            if self.current_dump_file_size + buffer_length > PVPANIC_MAX_FILE_SIZE {
+            // The dump file is opened in append mode, and guest memory is copied to it range by
+            // range. The file may be larger than the recorded size, for example when a previous
+            // copy failed half way. Track its real size before the check.
+            self.current_dump_file_size = mut_file
+                .metadata()
+                .map_or(PVPANIC_MAX_FILE_SIZE, |metadata| metadata.len());
+
+            if buffer_length > PVPANIC_MAX_FILE_SIZE.saturating_sub(self.current_dump_file_size) {
                 if !self.file_size_limit_violation {
                     error!(
                         "pvpanic: current dump file size {}, buffer length {}, exceeds the maximum allowed size {}",
@@ -392,8 +399,6 @@ impl PvPanicState {
                     error!("pvpanic: Failed to flush data to file: {:?}", e);
                 }
             }
-
-            self.current_dump_file_size += buffer_length;
         }
 
         Ok(())

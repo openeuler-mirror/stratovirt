@@ -346,6 +346,14 @@ pub fn fill_transfer_by_type(
         return;
     }
 
+    // The size is limited by `USBHOST_XFER_SIZE_LIMIT` in `setup_data_buffer`
+    // before the request reaches this point, so it always fits into the `c_int`
+    // length.
+    let Ok(length) = i32::try_from(size) else {
+        error!("Transfer size {} exceeds the length limit", size);
+        return;
+    };
+
     // SAFETY: have checked the validity of parameters of libusb_fill_*_transfer
     // before call libusb_fill_*_transfer.
     match transfer_type {
@@ -370,7 +378,7 @@ pub fn fill_transfer_by_type(
                 ep_number,
                 stream,
                 buffer_ptr,
-                size as i32,
+                length,
                 req_complete,
                 node.cast::<libc::c_void>(),
                 BULK_TIMEOUT,
@@ -384,7 +392,7 @@ pub fn fill_transfer_by_type(
                 handle.unwrap().as_raw(),
                 ep_number,
                 buffer_ptr,
-                size as i32,
+                length,
                 req_complete,
                 node.cast::<libc::c_void>(),
                 INTERRUPT_TIMEOUT,

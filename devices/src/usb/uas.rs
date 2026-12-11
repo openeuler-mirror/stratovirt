@@ -72,7 +72,7 @@ const UAS_IU_ID_TASK_MGMT: u8 = 0x05;
 const UAS_RC_TMF_COMPLETE: u8 = 0x00;
 const _UAS_RC_INVALID_IU: u8 = 0x02;
 const UAS_RC_TMF_NOT_SUPPORTED: u8 = 0x04;
-const _UAS_RC_TMF_FAILED: u8 = 0x05;
+const UAS_RC_TMF_FAILED: u8 = 0x05;
 const _UAS_RC_TMF_SUCCEEDED: u8 = 0x08;
 const _UAS_RC_INCORRECT_LUN: u8 = 0x09;
 const _UAS_RC_OVERLAPPED_TAG: u8 = 0x0A;
@@ -694,10 +694,23 @@ impl UsbUas {
         match tmf {
             UAS_TMF_ABORT_TASK => {
                 // SAFETY: IU is guaranteed to be of type task management.
-                let task_tag = unsafe { iu.body.task_management.task_tag } as usize;
+                let task_tag =
+                    usize::from(u16::from_be(unsafe { iu.body.task_management.task_tag }));
+
+                if task_tag > UAS_MAX_STREAMS {
+                    Self::fill_response(
+                        &mut uas_request.status.lock().unwrap(),
+                        tag,
+                        UAS_RC_TMF_FAILED,
+                    );
+                    uas_request.complete();
+                    bail!("invalid task_tag {}", task_tag);
+                }
+
+                // Only the command which has not started is dropped. The status and data packets
+                // which arrived before it are left queued, they are used by the next command on
+                // the stream.
                 self.commands[task_tag] = None;
-                self.statuses[task_tag] = None;
-                self.data[task_tag] = None;
                 trace::usb_uas_tmf_abort_task(self.device_id(), task_tag);
                 Self::fill_response(
                     &mut uas_request.status.lock().unwrap(),
@@ -972,7 +985,28 @@ impl UsbDevice for UsbUas {
                 let iov_size = locked_packet.get_iovecs_size() as usize;
                 let iu_len = min(iov_size, size_of::<UasIU>());
                 locked_packet.transfer_packet(iu.as_mut_bytes(), iu_len);
+                drop(locked_packet);
+
+                if !matches!(iu.header.id, UAS_IU_ID_COMMAND | UAS_IU_ID_TASK_MGMT) {
+                    warn!(
+                        "UAS {} device unknown command IU id {}.",
+                        self.device_id(),
+                        iu.header.id
+                    );
+                    packet.lock().unwrap().status = UsbPacketStatus::Stall;
+                    return;
+                }
+
                 let stream = u16::from_be(iu.header.tag) as usize;
+                if stream > UAS_MAX_STREAMS {
+                    warn!(
+                        "UAS {} device invalid tag {} in command IU.",
+                        self.device_id(),
+                        stream
+                    );
+                    packet.lock().unwrap().status = UsbPacketStatus::Stall;
+                    return;
+                }
 
                 if self.commands[stream].is_some() {
                     warn!(
