@@ -153,8 +153,13 @@ fn load_initrd(
 
     let mut initrd_image = File::open(config.initrd.as_ref().unwrap())
         .with_context(|| BootLoaderError::BootLoaderOpenInitrd)?;
-    let initrd_size = initrd_image.metadata().unwrap().len();
-    let initrd_addr = (initrd_addr_max - initrd_size) & !0xfff_u64;
+    let initrd_size = initrd_image
+        .metadata()
+        .context("Failed to read initrd metadata")?
+        .len();
+    let initrd_addr = initrd_addr_max.checked_sub(initrd_size).with_context(|| {
+        format!("Initrd size {initrd_size} exceeds the loading limit {initrd_addr_max}")
+    })? & !0xfff_u64;
 
     if write_guest_mem {
         load_image(&mut initrd_image, initrd_addr, sys_mem)
