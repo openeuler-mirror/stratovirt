@@ -563,10 +563,10 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             return Ok(HostRange::DataNotInit(size));
         }
         let (cluster_type, host_start, bytes) = self.get_continuous_address(guest_offset, size)?;
-        if cluster_type.is_read_zero() {
-            Ok(HostRange::DataNotInit(bytes))
-        } else {
-            Ok(HostRange::DataAddress(host_start, bytes))
+        match cluster_type {
+            Qcow2ClusterType::Compressed => bail!("Reading compressed clusters is not supported"),
+            t if t.is_read_zero() => Ok(HostRange::DataNotInit(bytes)),
+            _ => Ok(HostRange::DataAddress(host_start, bytes)),
         }
     }
 
@@ -576,6 +576,11 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         let l2_table = self.get_table_cluster(guest_offset)?;
         let mut l2_entry = l2_table.borrow_mut().get_entry_map(l2_index as usize)?;
         let old_l2_entry = l2_entry;
+        // StratoVirt does not support compressed clusters. Their descriptor is not a host
+        // cluster offset, so the cluster can be neither written in place nor copied.
+        if Qcow2ClusterType::get_cluster_type(l2_entry) == Qcow2ClusterType::Compressed {
+            bail!("Writing compressed clusters is not supported");
+        }
         l2_entry &= !QCOW2_OFLAG_ZERO;
         let mut cluster_addr = l2_entry & L2_TABLE_OFFSET_MASK;
         // No zeroing is needed when allocating a new data cluster:
@@ -800,6 +805,12 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                 .borrow_mut()
                 .get_entry_map(new_l2_index as usize)?;
             let entry_type = Qcow2ClusterType::get_cluster_type(old_l2_entry);
+            // Compressed clusters are not supported. Reject the cluster before its entry is
+            // changed: the change is written back right away, even if freeing the cluster
+            // fails afterwards, and the cluster would silently turn into zeros.
+            if entry_type == Qcow2ClusterType::Compressed {
+                bail!("Compressed is not supported");
+            }
             let mut new_l2_entry = old_l2_entry;
             let unmap: bool = entry_type.is_allocated();
             if unmap {
@@ -838,6 +849,10 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                 .borrow_mut()
                 .get_entry_map(new_l2_index as usize)?;
             let entry_type = Qcow2ClusterType::get_cluster_type(old_l2_entry);
+            // Same as in zero_in_l2_slice: never change the entry of a compressed cluster.
+            if entry_type == Qcow2ClusterType::Compressed {
+                bail!("Compressed is not supported");
+            }
             let mut new_l2_entry = old_l2_entry;
 
             if entry_type.is_allocated() {
@@ -2489,6 +2504,71 @@ mod test {
 
         let res = qcow2_read(&mut qcow2, &mut buf, disk_size as usize + 100);
         assert!(res.is_err());
+    }
+
+    // StratoVirt does not support compressed clusters. Neither the read path nor the
+    // write path may treat one as a normal cluster.
+    #[test]
+    fn test_compressed_cluster_rejected() {
+        let path = "/tmp/block_backend_test_compressed_cluster.qcow2";
+        let (_, mut qcow2) = create_qcow2(path);
+
+        // Allocate the first guest cluster, then mark it as compressed.
+        qcow2_write(&mut qcow2, &vec![0x5a_u8; 4096], 0).unwrap();
+        let l2_table = qcow2.get_table_cluster(0).unwrap();
+        let l2_entry = l2_table.borrow_mut().get_entry_map(0).unwrap();
+
+        // The copied flag decides between writing in place and copy on write.
+        for compressed_entry in [
+            l2_entry | QCOW2_OFFSET_COMPRESSED,
+            (l2_entry & !QCOW2_OFFSET_COPIED) | QCOW2_OFFSET_COMPRESSED,
+        ] {
+            qcow2
+                .table
+                .update_l2_table(l2_table.clone(), 0, compressed_entry)
+                .unwrap();
+
+            assert!(qcow2.host_offset_for_read(0, 4096).is_err());
+            assert!(qcow2.host_offset_for_write(0, 4096).is_err());
+            assert!(qcow2.host_offset_for_write(0, 512).is_err());
+            // The rejected write leaves the entry untouched.
+            assert_eq!(
+                l2_table.borrow_mut().get_entry_map(0).unwrap(),
+                compressed_entry
+            );
+        }
+    }
+
+    // write_zeroes and discard must leave a compressed cluster alone. Its entry must not
+    // be changed before freeing the cluster fails: the change is written back right away
+    // and the cluster would turn into zeros.
+    #[test]
+    fn test_compressed_cluster_kept_on_write_zeroes_and_discard() {
+        let path = "/tmp/block_backend_test_compressed_cluster_discard.qcow2";
+        let (image, mut qcow2) = create_qcow2(path);
+
+        qcow2_write(&mut qcow2, &vec![0x5a_u8; 4096], 0).unwrap();
+        let l2_table = qcow2.get_table_cluster(0).unwrap();
+        let compressed_entry =
+            l2_table.borrow_mut().get_entry_map(0).unwrap() | QCOW2_OFFSET_COMPRESSED;
+        qcow2
+            .table
+            .update_l2_table(l2_table.clone(), 0, compressed_entry)
+            .unwrap();
+        qcow2.flush().unwrap();
+        let l2_address = qcow2.table.l1_table[0] & L1_TABLE_OFFSET_MASK;
+
+        qcow2.write_zeroes(0, 65536, (), false).unwrap();
+        qcow2.discard(0, 65536, ()).unwrap();
+
+        // The entry is unchanged, in the cache and on disk.
+        assert_eq!(
+            l2_table.borrow_mut().get_entry_map(0).unwrap(),
+            compressed_entry
+        );
+        let mut buf = [0_u8; ENTRY_SIZE as usize];
+        image.file.read_exact_at(&mut buf, l2_address).unwrap();
+        assert_eq!(BigEndian::read_u64(&buf), compressed_entry);
     }
 
     fn generate_iovecs(
