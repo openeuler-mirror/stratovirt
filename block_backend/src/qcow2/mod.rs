@@ -1013,8 +1013,22 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             bail!("Snapshot L1 table too large");
         }
 
+        // Make sure the snapshot's L1 table can actually cover the snapshot's disk size;
+        // otherwise after applying it, header.size would exceed what the L1 table can map
+        // and guest I/O above that limit would index l1_table out of bounds.
+        let cluster_size = self.header.cluster_size();
+        let l2_entries = cluster_size / ENTRY_SIZE;
+        let l1_entries_needed = snap.disk_size.div_ceil(cluster_size * l2_entries);
+        if u64::from(snap.l1_size) < l1_entries_needed {
+            bail!(
+                "Snapshot L1 table size {} too small for disk size {}",
+                snap.l1_size,
+                snap.disk_size
+            );
+        }
+
         if i64::MAX as u64 - u64::from(snap.l1_size) * ENTRY_SIZE < snap.l1_table_offset
-            || !is_aligned(self.header.cluster_size(), snap.l1_table_offset)
+            || !is_aligned(cluster_size, snap.l1_table_offset)
         {
             bail!("Snapshot L1 table offset invalid");
         }
