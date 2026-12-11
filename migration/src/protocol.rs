@@ -639,12 +639,29 @@ impl DeviceStateDesc {
             if desc.contains(&field.alias) {
                 let (new_start, new_end) = desc.get_slice_index(&field.alias)?;
                 let (start, mut end) = self.get_slice_index(&field.alias)?;
+                let new_len = new_end - new_start;
+                let old_len = end - start;
 
                 // Make snap_desc field data length fit with current field data length.
-                if new_end - new_start > end - start {
-                    end += (new_end - new_start) - (end - start);
+                // Both descriptors come from the peer; check the adjusted range.
+                if new_len > old_len {
+                    end = end
+                        .checked_add(new_len - old_len)
+                        .filter(|&end| end <= self.size as usize)
+                        .with_context(|| {
+                            format!("Padded field {} does not fit in state", field.alias)
+                        })?;
                 } else {
-                    end -= (end - start) - (new_end - new_start);
+                    end -= old_len - new_len;
+                }
+
+                if new_end > current_slice.len() {
+                    bail!(
+                        "Snapshot field {} out of range: {} > {}",
+                        field.alias,
+                        new_end,
+                        current_slice.len()
+                    );
                 }
 
                 target_slice[start..end].clone_from_slice(&current_slice[new_start..new_end]);
@@ -677,6 +694,42 @@ pub mod tests {
     use super::*;
     use migration_derive::{ByteCode, Desc};
     use util::byte_code::ByteCode;
+
+    #[test]
+    fn test_add_padding_rejects_overlong_snapshot_field() {
+        let current = DeviceStateDesc {
+            name: "TestState".to_string(),
+            alias: 0,
+            size: 8,
+            current_version: 1,
+            compat_version: 0,
+            fields: vec![FieldDesc {
+                var_name: "value".to_string(),
+                type_name: "u8".to_string(),
+                alias: "value".to_string(),
+                offset: 0,
+                size: 8,
+            }],
+        };
+        // The padded range would run past the target buffer.
+        let snapshot = DeviceStateDesc {
+            name: "TestState".to_string(),
+            alias: 0,
+            size: 1024,
+            current_version: 1,
+            compat_version: 0,
+            fields: vec![FieldDesc {
+                var_name: "value".to_string(),
+                type_name: "u8".to_string(),
+                alias: "value".to_string(),
+                offset: 0,
+                size: 1024,
+            }],
+        };
+        let mut data = vec![0u8; 1024];
+
+        assert!(current.add_padding(&snapshot, &mut data).is_err());
+    }
 
     #[test]
     fn test_normal_transfer() {

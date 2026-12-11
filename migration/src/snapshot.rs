@@ -365,50 +365,87 @@ impl MigrationManager {
         let locked_vmm = MIGRATION_MANAGER.vmm.read().unwrap();
         // Restore transports state.
         for _ in 0..locked_vmm.transports.len() {
-            let (transport_data, id, old_version) = Self::check_vm_state(fd, &snap_desc_db)?;
+            let instance = Self::read_instance(fd)?;
             let transport = locked_vmm
                 .transports
-                .get(&id)
-                .with_context(|| format!("Transport '{}' not found", id))?;
+                .get(&instance.name)
+                .with_context(|| format!("Transport '{}' not found", instance.name))?;
+            let (alias, max_state_size) = {
+                let transport = transport.lock().unwrap();
+                (transport.get_device_alias(), transport.max_state_size())
+            };
+            // Note: instance.object is get_device_alias() from save_device(); keep in sync.
+            if alias != instance.object {
+                bail!(
+                    "Transport '{}' type does not match its state",
+                    instance.name
+                );
+            }
+            let (transport_data, old_version) =
+                Self::check_vm_state(fd, &snap_desc_db, &instance, max_state_size)?;
             transport
                 .lock()
                 .unwrap()
                 .restore_mut_device(&transport_data, old_version)
-                .with_context(|| format!("Failed to restore transport '{}' state", id))?;
+                .with_context(|| {
+                    format!("Failed to restore transport '{}' state", instance.name)
+                })?;
         }
 
         // Restore devices state.
         for _ in 0..locked_vmm.devices.len() {
-            let (device_data, id, old_version) = Self::check_vm_state(fd, &snap_desc_db)?;
+            let instance = Self::read_instance(fd)?;
             let device = locked_vmm
                 .devices
-                .get(&id)
-                .with_context(|| format!("Device '{}' not found", id))?;
+                .get(&instance.name)
+                .with_context(|| format!("Device '{}' not found", instance.name))?;
+            let (alias, max_state_size) = {
+                let device = device.lock().unwrap();
+                (device.get_device_alias(), device.max_state_size())
+            };
+            // Note: instance.object is get_device_alias() from save_device(); keep in sync.
+            if alias != instance.object {
+                bail!("Device '{}' type does not match its state", instance.name);
+            }
+            let (device_data, old_version) =
+                Self::check_vm_state(fd, &snap_desc_db, &instance, max_state_size)?;
             device
                 .lock()
                 .unwrap()
                 .restore_mut_device(&device_data, old_version)
-                .with_context(|| format!("Failed to restore device '{}' state", id))?;
+                .with_context(|| format!("Failed to restore device '{}' state", instance.name))?;
         }
 
         // Restore CPUs state.
         for _ in 0..locked_vmm.cpus.len() {
-            let (cpu_data, id, old_version) = Self::check_vm_state(fd, &snap_desc_db)?;
+            let instance = Self::read_instance(fd)?;
             let cpu = locked_vmm
                 .cpus
-                .get(&id)
-                .with_context(|| format!("Cpu '{}' not found", id))?;
+                .get(&instance.name)
+                .with_context(|| format!("Cpu '{}' not found", instance.name))?;
+            // Note: instance.object is get_device_alias() from save_device(); keep in sync.
+            if cpu.get_device_alias() != instance.object {
+                bail!("Cpu '{}' type does not match its state", instance.name);
+            }
+            let (cpu_data, old_version) =
+                Self::check_vm_state(fd, &snap_desc_db, &instance, cpu.max_state_size())?;
             cpu.restore_device(&cpu_data, old_version)
-                .with_context(|| format!("Failed to restore cpu '{}' state", id))?;
+                .with_context(|| format!("Failed to restore cpu '{}' state", instance.name))?;
         }
 
         #[cfg(target_arch = "x86_64")]
         {
             // Restore kvm device state.
             if let Some(kvm) = &locked_vmm.kvm {
-                let (kvm_data, id, old_version) = Self::check_vm_state(fd, &snap_desc_db)?;
+                let instance = Self::read_instance(fd)?;
+                // Note: instance.object is get_device_alias() from save_device(); keep in sync.
+                if kvm.get_device_alias() != instance.object {
+                    bail!("Kvm type does not match its state");
+                }
+                let (kvm_data, old_version) =
+                    Self::check_vm_state(fd, &snap_desc_db, &instance, kvm.max_state_size())?;
                 kvm.restore_device(&kvm_data, old_version)
-                    .with_context(|| format!("Failed to restore kvm '{}' state", id))?;
+                    .with_context(|| format!("Failed to restore kvm '{}' state", instance.name))?;
             }
         }
 
@@ -416,13 +453,19 @@ impl MigrationManager {
         {
             // Restore GIC group state.
             for _ in 0..locked_vmm.gic_group.len() {
-                let (gic_data, id, old_version) = Self::check_vm_state(fd, &snap_desc_db)?;
+                let instance = Self::read_instance(fd)?;
                 let gic = locked_vmm
                     .gic_group
-                    .get(&id)
-                    .with_context(|| format!("Gic '{}' not found", id))?;
+                    .get(&instance.name)
+                    .with_context(|| format!("Gic '{}' not found", instance.name))?;
+                // Note: instance.object is get_device_alias() from save_device(); keep in sync.
+                if gic.get_device_alias() != instance.object {
+                    bail!("Gic '{}' type does not match its state", instance.name);
+                }
+                let (gic_data, old_version) =
+                    Self::check_vm_state(fd, &snap_desc_db, &instance, gic.max_state_size())?;
                 gic.restore_device(&gic_data, old_version)
-                    .with_context(|| format!("Failed to restore gic '{}' state", id))?;
+                    .with_context(|| format!("Failed to restore gic '{}' state", instance.name))?;
             }
         }
 
