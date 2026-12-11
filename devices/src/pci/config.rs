@@ -707,16 +707,22 @@ impl PciConfig {
     ///
     /// * `cap_id` - Capability ID.
     pub fn find_pci_cap(&self, cap_id: u8) -> usize {
-        let mut offset = self.config[CAP_LIST as usize];
+        let mut offset = self.config[CAP_LIST as usize] as usize;
         let mut cache_offsets = HashSet::new();
         cache_offsets.insert(offset);
         loop {
-            let cap = self.config[offset as usize];
+            // The restored chain may point past the config space.
+            let Some(&cap) = self.config.get(offset) else {
+                return 0xff;
+            };
             if cap == cap_id {
-                return offset as usize;
+                return offset;
             }
 
-            offset = self.config[offset as usize + NEXT_CAP_OFFSET as usize];
+            let Some(&next) = self.config.get(offset + NEXT_CAP_OFFSET as usize) else {
+                return 0xff;
+            };
+            offset = next as usize;
             if offset == 0 || cache_offsets.contains(&offset) {
                 return 0xff;
             }

@@ -503,6 +503,13 @@ impl StateTransfer for Serial {
     fn set_state_mut(&mut self, state: &[u8], _version: u32) -> Result<()> {
         let serial_state = SerialState::from_bytes(state)
             .with_context(|| MigrationError::FromBytesError("SERIAL"))?;
+        if serial_state.rbr_len > serial_state.rbr_value.len() {
+            bail!(
+                "Invalid serial rbr length {}, expected at most {}",
+                serial_state.rbr_len,
+                serial_state.rbr_value.len()
+            );
+        }
         let mut rbr = VecDeque::<u8>::default();
         for i in 0..serial_state.rbr_len {
             rbr.push_back(serial_state.rbr_value[i]);
@@ -628,6 +635,11 @@ mod test {
         serial_state.scr = 2;
         serial_state.div = 0x02;
         serial_state.thr_pending = 1;
+
+        // rbr_len past the fixed array must be rejected.
+        serial_state.rbr_len = serial_state.rbr_value.len() + 1;
+        assert!(usart.set_state_mut(serial_state.as_bytes(), 0u32).is_err());
+        serial_state.rbr_len = 0;
 
         // Check state value recovered.
         assert!(usart.set_state_mut(serial_state.as_bytes(), 0u32).is_ok());
