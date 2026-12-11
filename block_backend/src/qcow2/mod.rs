@@ -1496,6 +1496,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
     }
 
     // Check if there exist intersection between given address range and qcow2 metadata.
+    // Returns 0 for no overlap, the flag of the overlapped metadata, or -1 for an invalid range.
     pub(crate) fn check_overlap(&self, ignore: u64, offset: u64, size: u64) -> i64 {
         let check = DEFAULT_QCOW2_METADATA_OVERLAP_CHECK & !ignore;
         if check == 0 {
@@ -1507,29 +1508,32 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             return METADATA_OVERLAP_CHECK_MAINHEADER as i64;
         }
 
-        let size = round_up(
+        let size = match round_up(
             self.refcount.offset_into_cluster(offset) + size,
             cluster_size,
-        )
-        .unwrap() as usize;
+        ) {
+            Some(size) => size as usize,
+            None => return -1,
+        };
         let offset = self.refcount.start_of_cluster(offset) as usize;
         if usize::MAX - offset < size {
             // Ensure there exist no overflow.
             return -1;
         }
 
-        // SAFETY: all tables have been assigned, indicating that their addresses are reasonable.
-        if check & METADATA_OVERLAP_CHECK_ACTIVEL1 != 0
-            && self.header.l1_size != 0
-            && ranges_overlap(
+        // ranges_overlap() fails only when a metadata range overflows, which means
+        // the metadata is invalid.
+        if check & METADATA_OVERLAP_CHECK_ACTIVEL1 != 0 && self.header.l1_size != 0 {
+            match ranges_overlap(
                 offset,
                 size,
                 self.header.l1_table_offset as usize,
                 self.header.l1_size as usize * ENTRY_SIZE as usize,
-            )
-            .unwrap()
-        {
-            return METADATA_OVERLAP_CHECK_ACTIVEL1 as i64;
+            ) {
+                Ok(true) => return METADATA_OVERLAP_CHECK_ACTIVEL1 as i64,
+                Ok(false) => {}
+                Err(_) => return -1,
+            }
         }
 
         if check & METADATA_OVERLAP_CHECK_ACTIVEL2 != 0 {
@@ -1542,16 +1546,17 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             }
         }
 
-        if check & METADATA_OVERLAP_CHECK_REFCOUNTTABLE != 0
-            && ranges_overlap(
+        if check & METADATA_OVERLAP_CHECK_REFCOUNTTABLE != 0 {
+            match ranges_overlap(
                 offset,
                 size,
                 self.header.refcount_table_offset as usize,
                 self.header.refcount_table_clusters as usize * cluster_size as usize,
-            )
-            .unwrap()
-        {
-            return METADATA_OVERLAP_CHECK_REFCOUNTTABLE as i64;
+            ) {
+                Ok(true) => return METADATA_OVERLAP_CHECK_REFCOUNTTABLE as i64,
+                Ok(false) => {}
+                Err(_) => return -1,
+            }
         }
 
         if check & METADATA_OVERLAP_CHECK_REFCOUNTBLOCK != 0 {
@@ -1564,29 +1569,30 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             }
         }
 
-        if check & METADATA_OVERLAP_CHECK_SNAPSHOTTABLE != 0
-            && ranges_overlap(
+        if check & METADATA_OVERLAP_CHECK_SNAPSHOTTABLE != 0 {
+            match ranges_overlap(
                 offset,
                 size,
                 self.snapshot.snapshot_table_offset as usize,
                 self.snapshot.snapshot_size as usize,
-            )
-            .unwrap()
-        {
-            return METADATA_OVERLAP_CHECK_SNAPSHOTTABLE as i64;
+            ) {
+                Ok(true) => return METADATA_OVERLAP_CHECK_SNAPSHOTTABLE as i64,
+                Ok(false) => {}
+                Err(_) => return -1,
+            }
         }
 
         if check & METADATA_OVERLAP_CHECK_INACTIVEL1 != 0 {
             for snap in &self.snapshot.snapshots {
-                if ranges_overlap(
+                match ranges_overlap(
                     offset,
                     size,
                     snap.l1_table_offset as usize,
                     snap.l1_size as usize * ENTRY_SIZE as usize,
-                )
-                .unwrap()
-                {
-                    return METADATA_OVERLAP_CHECK_INACTIVEL1 as i64;
+                ) {
+                    Ok(true) => return METADATA_OVERLAP_CHECK_INACTIVEL1 as i64,
+                    Ok(false) => {}
+                    Err(_) => return -1,
                 }
             }
         }
