@@ -494,7 +494,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         if let Some(entry) = self.table.get_l2_table_cache_entry(guest_offset) {
             entry.borrow_mut().get_entry_map(l2_index as usize)
         } else {
-            let l2_address = self.table.get_l1_table_entry(guest_offset) & L1_TABLE_OFFSET_MASK;
+            let l2_address = self.table.get_l1_table_entry(guest_offset)? & L1_TABLE_OFFSET_MASK;
             if l2_address == 0 {
                 bail!("L2 table is unallocated when get l2 cache");
             }
@@ -558,7 +558,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             .table
             .get_l2_table_max_remain_size(guest_offset, self.offset_into_cluster(guest_offset));
         let size = std::cmp::min(req_len, l2_max_len);
-        let l2_address = self.table.get_l1_table_entry(guest_offset) & L1_TABLE_OFFSET_MASK;
+        let l2_address = self.table.get_l1_table_entry(guest_offset)? & L1_TABLE_OFFSET_MASK;
         if l2_address == 0 {
             return Ok(HostRange::DataNotInit(size));
         }
@@ -704,7 +704,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             bail!("Need to grow l1 table size.");
         }
 
-        let l1_entry = self.table.get_l1_table_entry(guest_offset);
+        let l1_entry = self.table.get_l1_table_entry(guest_offset)?;
         let mut l2_address = l1_entry & L1_TABLE_OFFSET_MASK;
         // Align to cluster size.
         if (l2_address & (self.header.cluster_size() - 1)) != 0 {
@@ -2512,6 +2512,20 @@ mod test {
         assert!(res.is_err());
     }
 
+    #[test]
+    fn test_get_l1_table_entry_out_of_range() {
+        let path = "/tmp/block_backend_test_l1_entry_out_of_range.qcow2";
+        let (_, qcow2) = create_qcow2(path);
+
+        // One L1 entry maps an L2 table, i.e. cluster_size / ENTRY_SIZE clusters.
+        let cluster_size = qcow2.header.cluster_size();
+        let mapped_size =
+            u64::from(qcow2.header.l1_size) * (cluster_size / ENTRY_SIZE) * cluster_size;
+
+        assert!(qcow2.table.get_l1_table_entry(mapped_size - 1).is_ok());
+        assert!(qcow2.table.get_l1_table_entry(mapped_size).is_err());
+    }
+
     // StratoVirt does not support compressed clusters. Neither the read path nor the
     // write path may treat one as a normal cluster.
     #[test]
@@ -3065,8 +3079,11 @@ mod test {
             .get_l2_table_cache_entry(guest_offset)
             .is_none()
         {
-            let l2_address =
-                qcow2_driver.table.get_l1_table_entry(guest_offset) & L1_TABLE_OFFSET_MASK;
+            let l2_address = qcow2_driver
+                .table
+                .get_l1_table_entry(guest_offset)
+                .expect("L1 table index in range")
+                & L1_TABLE_OFFSET_MASK;
             let l2_cluster = qcow2_driver.load_cluster(l2_address).unwrap();
             let l2_table = Rc::new(RefCell::new(
                 CacheTable::new(l2_address, l2_cluster, ENTRY_SIZE_U64).unwrap(),
