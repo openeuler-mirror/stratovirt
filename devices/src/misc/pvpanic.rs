@@ -711,7 +711,9 @@ impl StateTransfer for PvPanicPci {
 
         self.dev_id
             .store(pvpanic_pci_state.dev_id, Ordering::Release);
-        self.base.set_pci_state(&pvpanic_pci_state.pci_state);
+        self.base
+            .set_pci_state(&pvpanic_pci_state.pci_state)
+            .with_context(|| "Failed to restore pvpanic config state")?;
         self.pvpanic
             .lock()
             .unwrap()

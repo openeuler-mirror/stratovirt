@@ -284,7 +284,9 @@ impl StateTransfer for Ivshmem {
             .with_context(|| migration::error::MigrationError::FromBytesError("Ivshmem"))?;
 
         self.dev_id.store(ivshm_state.dev_id, Ordering::Release);
-        self.base.set_pci_state(&ivshm_state.pci_state);
+        self.base
+            .set_pci_state(&ivshm_state.pci_state)
+            .with_context(|| "Failed to restore ivshmem config state")?;
         Ok(())
     }
 

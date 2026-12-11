@@ -144,7 +144,10 @@ impl Msix {
 
     pub fn is_enabled(&self, config: &[u8]) -> bool {
         let offset: usize = self.msix_cap_offset as usize + MSIX_CAP_CONTROL as usize;
-        let msix_ctl = le_read_u16(config, offset).unwrap();
+        // Treat a restored out-of-range cap offset as not enabled.
+        let Ok(msix_ctl) = le_read_u16(config, offset) else {
+            return false;
+        };
         if msix_ctl & MSIX_CAP_ENABLE > 0 {
             return true;
         }
@@ -153,7 +156,10 @@ impl Msix {
 
     pub fn is_func_masked(&self, config: &[u8]) -> bool {
         let offset: usize = self.msix_cap_offset as usize + MSIX_CAP_CONTROL as usize;
-        let msix_ctl = le_read_u16(config, offset).unwrap();
+        // Treat a restored out-of-range cap offset as masked.
+        let Ok(msix_ctl) = le_read_u16(config, offset) else {
+            return true;
+        };
         if msix_ctl & MSIX_CAP_FUNC_MASK > 0 {
             return true;
         }
@@ -248,6 +254,9 @@ impl Msix {
     }
 
     pub fn register_irqfd(&mut self, vector: u16, call_fd: Arc<EventFd>) -> Result<()> {
+        if vector as usize >= self.table.len() / MSIX_TABLE_ENTRY_SIZE as usize {
+            bail!("Invalid msix vector {}", vector);
+        }
         let entry = self.get_message(vector);
         let msix_vector = MsiVector {
             msg_addr_lo: entry.address_lo,
@@ -488,6 +497,18 @@ impl StateTransfer for Msix {
         let msix_state: MsixState = serde_json::from_slice(state)
             .with_context(|| MigrationError::FromBytesError("MsixState"))?;
 
+        // The restored table must match this device's MSI-X geometry, so vector
+        // lookups and the PBA stay within the buffers sized at init.
+        if msix_state.table.len() != self.table.len() || msix_state.pba.len() != self.pba.len() {
+            bail!(
+                "Invalid msix state length: table {}, pba {}, expected {} and {}",
+                msix_state.table.len(),
+                msix_state.pba.len(),
+                self.table.len(),
+                self.pba.len()
+            );
+        }
+
         self.table = msix_state.table.clone();
         self.pba = msix_state.pba.clone();
         self.func_masked = msix_state.func_masked;
@@ -713,6 +734,33 @@ mod tests {
         assert!(msix.is_vector_masked(1));
         msix.table[(MSIX_TABLE_ENTRY_SIZE + MSIX_TABLE_VEC_CTL) as usize] &= !MSIX_TABLE_MASK_BIT;
         assert!(!msix.is_vector_masked(1));
+    }
+
+    #[test]
+    fn test_restore_rejects_invalid_table_or_pba() {
+        let mut msix = Msix::new(32, 8, 64, Arc::new(AtomicU16::new(0)), None);
+        let state = |table_len: usize, pba_len: usize| MsixState {
+            table: vec![0; table_len],
+            pba: vec![0; pba_len],
+            func_masked: true,
+            enabled: true,
+            msix_cap_offset: 64,
+            dev_id: 0,
+        };
+
+        // Table and PBA must match this device's vector count.
+        let short_table = serde_json::to_vec(&state(16, 8)).unwrap();
+        assert!(msix.set_state_mut(&short_table, 0).is_err());
+
+        let short_pba = serde_json::to_vec(&state(32, 7)).unwrap();
+        assert!(msix.set_state_mut(&short_pba, 0).is_err());
+
+        let valid = serde_json::to_vec(&state(32, 8)).unwrap();
+        assert!(msix.set_state_mut(&valid, 0).is_ok());
+
+        // Vectors past the table must be rejected before indexing it.
+        let call_fd = Arc::new(EventFd::new(0).unwrap());
+        assert!(msix.register_irqfd(2, call_fd).is_err());
     }
 
     #[test]
