@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, Context, Result};
 use byteorder::{ByteOrder, LittleEndian};
 use clap::{ArgAction, Parser};
+use log::error;
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::ioctl::ioctl_with_ref;
 
@@ -164,19 +165,35 @@ impl Vsock {
                 return Ok(());
             }
 
-            self.mem_space
-                .write_object(
-                    &VIRTIO_VSOCK_EVENT_TRANSPORT_RESET,
-                    element.in_iovec[0].addr,
-                    AddressAttr::Ram,
-                )
-                .with_context(|| "Failed to write buf for virtio vsock event")?;
+            // Validate the element before writing: it must provide a
+            // device-writable buffer at least as long as the event.
+            // Otherwise indexing in_iovec[0] panics when the chain only
+            // carries device-readable descriptors.
+            let event_len = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.as_bytes().len() as u64;
+            let mut used_len: u32 = 0;
+            if element.in_iovec.is_empty() || u64::from(element.in_iovec[0].len) < event_len {
+                error!(
+                    "Invalid vsock event virtqueue element: desc_num {}, in_iovec {}",
+                    element.desc_num,
+                    element.in_iovec.len()
+                );
+                // Return the buffer to the guest without writing an event.
+            } else {
+                self.mem_space
+                    .write_object(
+                        &VIRTIO_VSOCK_EVENT_TRANSPORT_RESET,
+                        element.in_iovec[0].addr,
+                        AddressAttr::Ram,
+                    )
+                    .with_context(|| "Failed to write buf for virtio vsock event")?;
+                used_len = event_len as u32;
+            }
+
+            // The buffer is returned to the guest on both paths, so the guest is
+            // notified on both paths as well.
             event_queue_locked
                 .vring
-                .add_used(
-                    element.index,
-                    VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.as_bytes().len() as u32,
-                )
+                .add_used(element.index, used_len)
                 .with_context(|| format!("Failed to add used ring {}", element.index))?;
 
             if let Some(interrupt_cb) = &self.interrupt_cb {
