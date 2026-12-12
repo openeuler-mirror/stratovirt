@@ -386,17 +386,20 @@ impl InputIoHandler {
                 self.event_buf.clear();
                 return Ok(());
             }
-            self.mem_space.write_object(
-                event,
-                elem.in_iovec[0].addr,
-                address_space::AddressAttr::Ram,
-            )?;
-            event_index_list.push(elem.index);
+            let written = elem
+                .iov_from_buf_with_offset(
+                    &self.mem_space,
+                    locked_event_queue.vring.get_cache(),
+                    0,
+                    event.as_bytes(),
+                )
+                .context("Failed to write input event to event queue")?;
+            event_index_list.push((elem.index, written as u32));
         }
-        for index in event_index_list.iter() {
+        for (index, len) in event_index_list.iter() {
             locked_event_queue
                 .vring
-                .add_used(*index, size_of::<VirtioInputEvent>() as u32)
+                .add_used(*index, *len)
                 .with_context(|| "Failed to add input response into used queue")?;
         }
         (self.interrupt_cb)(
@@ -426,6 +429,7 @@ impl InputIoHandler {
                     }
                     if let Err(e) = self.input_event_send(&evt) {
                         error!("Failed to send event: {:?}", e);
+                        self.event_buf.clear();
                         report_virtio_error(
                             self.interrupt_cb.clone(),
                             self.driver_features,
@@ -450,6 +454,7 @@ impl InputIoHandler {
             Ok(_) => true,
             Err(e) => {
                 error!("Failed to send event: {:?}", e);
+                self.event_buf.clear();
                 report_virtio_error(
                     self.interrupt_cb.clone(),
                     self.driver_features,
