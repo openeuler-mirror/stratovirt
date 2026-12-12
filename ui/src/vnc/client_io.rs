@@ -56,6 +56,8 @@ pub const APP_NAME: &str = "stratovirt";
 const MAX_RECVBUF_LEN: usize = 1024;
 const NUM_OF_COLORMAP: u16 = 256;
 const MAX_COLOR_SHIFT: u8 = 32;
+/// Maximum ClientCutText payload accepted from a VNC client, 1MB.
+const MAX_CUT_TEXT_LEN: usize = 1 << 20;
 
 // VNC encodings types.
 pub const ENCODING_RAW: i32 = 0;
@@ -1101,6 +1103,22 @@ impl ClientIoHandler {
         if self.expect == 8 {
             let buf = [buf[4], buf[5], buf[6], buf[7]];
             let len = u32::from_be_bytes(buf);
+            // Limit the ClientCutText payload to 1MB: a client declaring a huge
+            // length would otherwise make expect grow without bound and hold/park
+            // session indefinitely.
+            if len > MAX_CUT_TEXT_LEN as u32 {
+                error!(
+                    "vnc: client_cut_text payload {} bytes exceeds limit of {} bytes",
+                    len, MAX_CUT_TEXT_LEN
+                );
+                // Mark the session disconnected: without this the handler
+                // keeps re-reading the same 8-byte header from the input
+                // buffer in a tight loop, starving the main loop so the
+                // disconnect event would never be processed.
+                self.client.conn_state.lock().unwrap().dis_conn = true;
+                vnc_disconnect_start(&self.client);
+                return;
+            }
             if len > 0 {
                 self.expect += len as usize;
                 return;
