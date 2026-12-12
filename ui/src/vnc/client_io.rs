@@ -1052,8 +1052,10 @@ impl ClientIoHandler {
         let width = get_image_width(locked_surface.server_image);
         let height = get_image_height(locked_surface.server_image);
         drop(locked_surface);
-        x = ((u64::from(x) * ABS_MAX) / width as u64) as u16;
-        y = ((u64::from(y) * ABS_MAX) / height as u64) as u16;
+        if width > 0 && height > 0 {
+            x = ((u64::from(x) * ABS_MAX) / width as u64) as u16;
+            y = ((u64::from(y) * ABS_MAX) / height as u64) as u16;
+        }
 
         // ASCII -> HidCode.
         let new_button = buf[1];
