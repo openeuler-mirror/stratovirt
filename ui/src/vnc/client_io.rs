@@ -55,6 +55,7 @@ use util::{
 pub const APP_NAME: &str = "stratovirt";
 const MAX_RECVBUF_LEN: usize = 1024;
 const NUM_OF_COLORMAP: u16 = 256;
+const MAX_COLOR_SHIFT: u8 = 32;
 
 // VNC encodings types.
 pub const ENCODING_RAW: i32 = 0;
@@ -798,6 +799,32 @@ impl ClientIoHandler {
             self.client.conn_state.lock().unwrap().dis_conn = true;
             return Err(anyhow!(VncError::ProtocolMessageFailed(String::from(
                 "set pixel format"
+            ))));
+        }
+
+        // Reject color components that would corrupt the shift/mask arithmetic in set_color_info():
+        // - max above 0xff is truncated when stored, mismatching the mask;
+        // - shift >= MAX_COLOR_SHIFT overflows the u32 shift (panic on debug builds);
+        // - shift >= bit_per_pixel produces a meaningless mask.
+        if red_max > u16::from(u8::MAX)
+            || green_max > u16::from(u8::MAX)
+            || blue_max > u16::from(u8::MAX)
+        {
+            self.client.conn_state.lock().unwrap().dis_conn = true;
+            return Err(anyhow!(VncError::ProtocolMessageFailed(String::from(
+                "set pixel format color max"
+            ))));
+        }
+        if red_shift >= MAX_COLOR_SHIFT
+            || red_shift >= bit_per_pixel
+            || green_shift >= MAX_COLOR_SHIFT
+            || green_shift >= bit_per_pixel
+            || blue_shift >= MAX_COLOR_SHIFT
+            || blue_shift >= bit_per_pixel
+        {
+            self.client.conn_state.lock().unwrap().dis_conn = true;
+            return Err(anyhow!(VncError::ProtocolMessageFailed(String::from(
+                "set pixel format color shift"
             ))));
         }
 
