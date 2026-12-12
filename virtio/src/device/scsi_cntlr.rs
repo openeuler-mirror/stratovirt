@@ -22,12 +22,12 @@ use log::{error, info, warn};
 use vmm_sys_util::{epoll::EventSet, eventfd::EventFd};
 
 use crate::{
-    check_config_space_rw, gpa_hva_iovec_map, iov_discard_front, iov_read_object,
-    read_config_default, report_virtio_error, Element, Queue, VirtioBase, VirtioDevice,
+    check_config_space_rw, gpa_hva_iovec_map, iov_discard_front, iov_read_object, iov_write_object,
+    read_config_default, report_virtio_error, ElemIovec, Element, Queue, VirtioBase, VirtioDevice,
     VirtioError, VirtioInterrupt, VirtioInterruptType, VIRTIO_F_RING_EVENT_IDX,
     VIRTIO_F_RING_INDIRECT_DESC, VIRTIO_F_VERSION_1, VIRTIO_TYPE_SCSI,
 };
-use address_space::{AddressAttr, AddressSpace, GuestAddress};
+use address_space::{AddressAttr, AddressSpace};
 use block_backend::BlockIoErrorCallback;
 use devices::ScsiBus::{
     ScsiBus, ScsiRequest, ScsiRequestOps, ScsiSense, ScsiXferMode, CHECK_CONDITION,
@@ -451,8 +451,9 @@ struct VirtioScsiRequest<T: Clone + ByteCode, U: Clone + ByteCode> {
     mode: ScsiXferMode,
     interrupt_cb: Arc<VirtioInterrupt>,
     driver_features: u64,
-    /// resp GPA.
-    resp_addr: GuestAddress,
+    /// Original response iovec, kept so the response is written strictly
+    /// with in the guest-provided in descriptors.
+    resp_iov: Vec<ElemIovec>,
     req: T,
     resp: U,
 }
@@ -499,7 +500,7 @@ impl<T: Clone + ByteCode + Default, U: Clone + ByteCode + Default> VirtioScsiReq
             interrupt_cb,
             driver_features,
             // SAFETY: in_iovec will not be empty since it has been checked after "iov_read_object".
-            resp_addr: elem.in_iovec[0].addr,
+            resp_iov: elem.in_iovec.clone(),
             req,
             resp,
         };
@@ -534,17 +535,28 @@ impl<T: Clone + ByteCode + Default, U: Clone + ByteCode + Default> VirtioScsiReq
     }
 
     fn complete(&self) -> Result<()> {
-        self.mem_space
-            .write_object(&self.resp, self.resp_addr, AddressAttr::Ram)
-            .with_context(|| "Failed to write the scsi response")?;
+        // Write the response through the guest-provided in iovec so the write
+        // is bounded by the descriptor lengths even when the first descriptor
+        // is shorter than the response.
+        {
+            let locked_queue = self.queue.lock().unwrap();
+            let cache = locked_queue.vring.get_cache();
+            iov_write_object(&self.mem_space, &self.resp_iov, cache, self.resp.clone())
+                .with_context(|| "Failed to write the scsi response")?;
+        }
+
+        // A request rejected by new() carries u32::MAX in data_len as a marker instead
+        // of a byte count, and nothing but its response was written.
+        let rejected = self.data_len == u32::MAX && self.mode == ScsiXferMode::ScsiXferNone;
+        let data_len = if rejected { 0 } else { self.data_len };
+        // The total chain length (in or out) is no more than
+        // DESC_CHAIN_MAX_TOTAL_LEN(1 << 32), saturate instead of overflowing.
+        let used_len = data_len.saturating_add(size_of::<U>() as u32);
 
         let mut queue_lock = self.queue.lock().unwrap();
-        // Note: U(response) is the header part of in_iov and self.data_len is the rest part of the
-        // in_iov or the out_iov. in_iov and out_iov total len is no more than
-        // DESC_CHAIN_MAX_TOTAL_LEN(1 << 32). So, it will not overflow here.
         queue_lock
             .vring
-            .add_used(self.desc_index, self.data_len + (size_of::<U>() as u32))
+            .add_used(self.desc_index, used_len)
             .with_context(|| {
                 format!(
                     "Failed to add used ring(scsi completion), index {}, len {}",
@@ -969,6 +981,78 @@ pub fn scsi_cntlr_create_scsi_bus(
 mod tests {
     use super::*;
     use machine_manager::config::str_slip_to_clap;
+
+    // A request rejected by new() carries u32::MAX in data_len as a marker. Nothing
+    // but its response is written, so the used ring must not report that marker.
+    #[test]
+    fn test_rejected_request_used_len() {
+        use crate::{QueueConfig, QUEUE_TYPE_SPLIT_VRING};
+        use address_space::GuestAddress;
+
+        const QUEUE_SIZE: u16 = 16;
+        const RESPONSE_ADDR: u64 = 0x1000;
+        const AVAIL_RING: u64 = 0x2000;
+        const USED_RING: u64 = 0x3000;
+
+        let mem_space = crate::tests::address_space_init();
+        let mut queue_config = QueueConfig::new(QUEUE_SIZE);
+        queue_config.desc_table = GuestAddress(0);
+        queue_config.avail_ring = GuestAddress(AVAIL_RING);
+        queue_config.used_ring = GuestAddress(USED_RING);
+        queue_config.ready = true;
+        queue_config.size = QUEUE_SIZE;
+        // SAFETY: all the rings are inside the guest memory of address_space_init().
+        unsafe {
+            queue_config.addr_cache.desc_table_host = mem_space
+                .get_host_address(queue_config.desc_table, AddressAttr::Ram)
+                .unwrap();
+            queue_config.addr_cache.avail_ring_host = mem_space
+                .get_host_address(queue_config.avail_ring, AddressAttr::Ram)
+                .unwrap();
+            queue_config.addr_cache.used_ring_host = mem_space
+                .get_host_address(queue_config.used_ring, AddressAttr::Ram)
+                .unwrap();
+        }
+        let queue = Arc::new(Mutex::new(
+            Queue::new(queue_config, QUEUE_TYPE_SPLIT_VRING).unwrap(),
+        ));
+
+        fn interrupt_cb(_: &VirtioInterruptType, _: Option<&Queue>, _: bool) -> Result<()> {
+            Ok(())
+        }
+
+        let request = CmdQueueRequest {
+            mem_space: mem_space.clone(),
+            queue,
+            desc_index: 0,
+            iovec: Vec::new(),
+            data_len: u32::MAX,
+            mode: ScsiXferMode::ScsiXferNone,
+            interrupt_cb: Arc::new(Box::new(interrupt_cb) as VirtioInterrupt),
+            driver_features: 0,
+            resp_iov: vec![ElemIovec {
+                addr: GuestAddress(RESPONSE_ADDR),
+                len: size_of::<VirtioScsiCmdResp>() as u32,
+            }],
+            req: VirtioScsiCmdReq::default(),
+            resp: VirtioScsiCmdResp {
+                response: VIRTIO_SCSI_S_FAILURE,
+                ..Default::default()
+            },
+        };
+
+        request.complete().unwrap();
+
+        // Used ring layout: flags(2) + idx(2), then entries of id(4) + len(4).
+        let id = mem_space
+            .read_object::<u32>(GuestAddress(USED_RING + 4), AddressAttr::Ram)
+            .unwrap();
+        let len = mem_space
+            .read_object::<u32>(GuestAddress(USED_RING + 8), AddressAttr::Ram)
+            .unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(len, size_of::<VirtioScsiCmdResp>() as u32);
+    }
 
     #[test]
     fn test_scsi_cntlr_config_cmdline_parser() {
