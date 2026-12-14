@@ -252,10 +252,58 @@ fn read_address_space_state(memory: &mut File) -> Result<AddressSpaceState> {
     serde_json::from_slice(&data_slice).with_context(|| MigrationError::FromBytesError("MEMORY"))
 }
 
+fn validate_ram_region_layout(ram_states: &[RamRegionState], total_region_size: u64) -> Result<()> {
+    let mut next_offset = 0_u64;
+    for region_state in ram_states.iter() {
+        if region_state.offset != next_offset {
+            bail!(
+                "Ram region {} offset {} does not follow {}",
+                region_state.name,
+                region_state.offset,
+                next_offset
+            );
+        }
+        next_offset = next_offset
+            .checked_add(region_state.size)
+            .with_context(|| format!("Ram region {} size overflow", region_state.name))?;
+    }
+    if next_offset != total_region_size {
+        bail!(
+            "Ram size {} does not match total region size {}",
+            next_offset,
+            total_region_size
+        );
+    }
+
+    Ok(())
+}
+
 impl AddressSpace {
     pub fn build_mapped_ram_from_snapshot(&self, memory: &mut File) -> Result<()> {
         let address_space_state = read_address_space_state(memory)?;
         let first_region_offset = memory.stream_position()?;
+
+        // Validate the snapshot layout against the file before mapping it.
+        validate_ram_region_layout(
+            &address_space_state.ram_region_state,
+            address_space_state.total_region_size,
+        )?;
+        let region_data_end = first_region_offset
+            .checked_add(address_space_state.total_region_size)
+            .with_context(|| {
+                format!(
+                    "Restore memory add overflow: {} + {}",
+                    first_region_offset, address_space_state.total_region_size
+                )
+            })?;
+        if region_data_end > memory.metadata()?.len() {
+            bail!(
+                "Mapped ram data end {:#x} exceeds snapshot file size {:#x}",
+                region_data_end,
+                memory.metadata()?.len()
+            );
+        }
+
         let cloned_file = match memory.try_clone() {
             Ok(file) => file,
             Err(e) => bail!("Failed to clone memory file: {:?}", e),
@@ -342,6 +390,32 @@ impl AddressSpace {
         let address_space_state = read_address_space_state(memory)?;
         let ram_data_file_offset = memory.stream_position()?;
 
+        // Validate the snapshot layout before handing any region to the daemon.
+        validate_ram_region_layout(
+            &address_space_state.ram_region_state,
+            address_space_state.total_region_size,
+        )?;
+        let region_data_end = if snapshot_memory == SnapshotMemoryMode::Full {
+            let end = ram_data_file_offset
+                .checked_add(address_space_state.total_region_size)
+                .with_context(|| {
+                    format!(
+                        "Restore memory add overflow: {} + {}",
+                        ram_data_file_offset, address_space_state.total_region_size
+                    )
+                })?;
+            if end > memory.metadata()?.len() {
+                bail!(
+                    "UFFD restore: RAM data end {:#x} exceeds snapshot file size {:#x}",
+                    end,
+                    memory.metadata()?.len()
+                );
+            }
+            Some(end)
+        } else {
+            None
+        };
+
         let machine_ram = self
             .get_machine_ram()
             .with_context(|| "This address space does not support migration.")?;
@@ -423,16 +497,8 @@ impl AddressSpace {
             .with_context(|| "UFFD restore: send_to_external_uffd_daemon failed")?;
         store_uffd_backend(uffd);
 
-        if snapshot_memory == SnapshotMemoryMode::Full {
+        if let Some(region_data_end) = region_data_end {
             // Skip the RAM data so the caller can restore the ram list section.
-            let region_data_end = ram_data_file_offset
-                .checked_add(address_space_state.total_region_size)
-                .with_context(|| {
-                    format!(
-                        "Restore memory add overflow: {} + {}",
-                        ram_data_file_offset, address_space_state.total_region_size
-                    )
-                })?;
             memory.seek(SeekFrom::Start(region_data_end))?;
         }
 
@@ -558,6 +624,12 @@ pub fn get_state_slice(state: &[u8]) -> Result<Vec<u8>> {
     Ok(data_slice)
 }
 
+/// Maximum size of an address space or ramlist state slice.
+/// 1 MiB covers the current limits (8 NUMA regions, a few aliases, and the
+/// ramlist's pflash/ivshmem entries). If they grow, raise this bound or read
+/// the slice incrementally without sizing an allocation from its length.
+const MAX_STATE_SLICE_SIZE: usize = 1 << 20;
+
 pub fn read_state_slice(file: &mut File) -> Result<Vec<u8>> {
     // Read state length.
     let size = size_of::<u64>();
@@ -566,7 +638,13 @@ pub fn read_state_slice(file: &mut File) -> Result<Vec<u8>> {
         bail!("Read state length error {:?}", e);
     }
     let state_len = u64::from_le_bytes(le_bytes.try_into().unwrap());
-    let total_len = size as u64 + state_len;
+    // The length comes from the snapshot; bound the allocation.
+    if state_len > MAX_STATE_SLICE_SIZE as u64 {
+        bail!("Invalid state length {}", state_len);
+    }
+    let total_len = (size as u64)
+        .checked_add(state_len)
+        .with_context(|| format!("State length overflow: {} + {}", size, state_len))?;
     let aligned_len = round_up(total_len, ALIGNMENT_SIZE)
         .with_context(|| format!("Failed to round up, total state len {}", total_len))?;
 
