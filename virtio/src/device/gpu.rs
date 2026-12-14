@@ -44,10 +44,7 @@ use crate::{
 use address_space::{AddressSpace, FileBackend, GuestAddress};
 use machine_manager::config::{get_pci_df, valid_id, DEFAULT_VIRTQUEUE_SIZE};
 use machine_manager::event_loop::{register_event_helper, unregister_event_helper};
-use migration::{
-    DeviceStateDesc, MigrationHook, MigrationManager, MigrationStatus, StateTransfer,
-    MAX_LARGE_DEVICE_STATE_SIZE,
-};
+use migration::{DeviceStateDesc, MigrationHook, MigrationManager, MigrationStatus, StateTransfer};
 use migration_derive::{ByteCode, DescSerde};
 use serde::{Deserialize, Serialize};
 use ui::console::{
@@ -2739,7 +2736,15 @@ impl MigrationHook for Gpu {
     }
 
     fn max_state_size(&self) -> usize {
-        MAX_LARGE_DEVICE_STATE_SIZE
+        // Image data is bounded by max_hostmem, cursor data is not accounted
+        // in used_hostmem, and JSON metadata is estimated at 8MiB per 256MiB.
+        let cursor_size = self.cfg.cursor_size as usize;
+        let cursor = cursor_size
+            .saturating_mul(cursor_size)
+            .saturating_mul(size_of::<u32>())
+            .saturating_mul(self.cfg.max_outputs as usize);
+        let hostmem = usize::try_from(self.cfg.max_hostmem).unwrap_or(usize::MAX);
+        hostmem.saturating_add(cursor).saturating_add(hostmem / 32)
     }
 
     fn save_gpu(&mut self, path: &str) -> Result<()> {
