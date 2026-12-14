@@ -177,7 +177,22 @@ impl PciDevBase {
         }
     }
 
-    pub fn set_pci_state(&mut self, pci_state: &PciState) {
+    pub fn set_pci_state(&mut self, pci_state: &PciState) -> Result<()> {
+        // Restored vectors must match this device's config space size.
+        let config_len = self.config.config.len();
+        if pci_state.config.len() != config_len
+            || pci_state.write_mask.len() != config_len
+            || pci_state.write_clear_mask.len() != config_len
+        {
+            bail!(
+                "Invalid pci state length: config {}, write_mask {}, write_clear_mask {}, expected {}",
+                pci_state.config.len(),
+                pci_state.write_mask.len(),
+                pci_state.write_clear_mask.len(),
+                config_len
+            );
+        }
+
         self.config.config = pci_state.config.clone();
         self.config.write_mask = pci_state.write_mask.clone();
         self.config.write_clear_mask = pci_state.write_clear_mask.clone();
@@ -185,6 +200,8 @@ impl PciDevBase {
         self.config.last_ext_cap_offset = pci_state.last_ext_cap_offset;
         self.config.last_ext_cap_end = pci_state.last_ext_cap_end;
         self.bme.store(pci_state.bme, Ordering::Release);
+
+        Ok(())
     }
 }
 
@@ -575,5 +592,34 @@ mod tests {
 
         let dev = TestPciDevice::new("PCI device", 0, Arc::downgrade(&parent_bus));
         assert_eq!(dev.set_dev_id(1, 2), 258);
+    }
+
+    #[test]
+    fn test_restore_rejects_invalid_pci_state() {
+        let sys_mem = AddressSpace::new(
+            Region::init_container_region(u64::max_value(), "sysmem"),
+            "sysmem",
+            None,
+            false,
+        )
+        .unwrap();
+        let parent_bus = Arc::new(Mutex::new(PciBus::new(
+            String::from("test bus"),
+            #[cfg(target_arch = "x86_64")]
+            Region::init_container_region(1 << 16, "parent_bus"),
+            sys_mem.root().clone(),
+        ))) as Arc<Mutex<dyn Bus>>;
+        let mut dev = TestPciDevice::new("PCI device", 0, Arc::downgrade(&parent_bus));
+
+        let state = dev.base.get_pci_state();
+        assert!(dev.base.set_pci_state(&state).is_ok());
+
+        let mut short_config = state.clone();
+        short_config.config.pop();
+        assert!(dev.base.set_pci_state(&short_config).is_err());
+
+        let mut short_mask = state.clone();
+        short_mask.write_mask.pop();
+        assert!(dev.base.set_pci_state(&short_mask).is_err());
     }
 }

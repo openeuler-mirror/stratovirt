@@ -452,7 +452,9 @@ impl StateTransfer for XhciPciDevice {
             .with_context(|| migration::error::MigrationError::FromBytesError("XHCI"))?;
 
         self.dev_id.store(xhci_pci_state.dev_id, Ordering::Release);
-        self.base.set_pci_state(&xhci_pci_state.pci_state);
+        self.base
+            .set_pci_state(&xhci_pci_state.pci_state)
+            .with_context(|| "Failed to restore xhci config state")?;
         self.xhci
             .lock()
             .unwrap()

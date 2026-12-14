@@ -671,7 +671,9 @@ impl StateTransfer for RootPort {
         let root_port_state: RootPortState = serde_json::from_slice(state)
             .with_context(|| MigrationError::FromBytesError("ROOT_PORT"))?;
 
-        self.base.set_pci_state(&root_port_state.pci_state);
+        self.base
+            .set_pci_state(&root_port_state.pci_state)
+            .with_context(|| "Failed to restore root port config state")?;
 
         Ok(())
     }

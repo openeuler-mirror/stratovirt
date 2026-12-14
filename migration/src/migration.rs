@@ -17,11 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use log::{info, warn};
+use log::info;
 
 use crate::general::Lifecycle;
 use crate::manager::MIGRATION_MANAGER;
-use crate::protocol::{MemBlock, MigrationStatus, Request, Response, TransStatus};
+use crate::protocol::{FileFormat, MemBlock, MigrationStatus, Request, Response, TransStatus};
 use crate::MigrateMemSlot;
 use crate::{MigrationError, MigrationManager};
 use machine_manager::config::{get_pci_bdf, PciBdf, VmConfig};
@@ -151,7 +151,8 @@ impl MigrationManager {
                     bail!("Cancel migration from source");
                 }
                 _ => {
-                    warn!("Unable to distinguish status");
+                    // Unknown statuses cannot recover; fail instead of spinning.
+                    bail!("Unable to distinguish status {}", request.status as u16);
                 }
             }
         }
@@ -488,6 +489,9 @@ impl MigrationManager {
     {
         let header = Self::restore_header(fd)?;
         header.check_header()?;
+        if header.format != FileFormat::Device {
+            bail!("Invalid device state format in migration stream");
+        }
         let desc_db = Self::restore_desc_db(fd, header.desc_len)
             .with_context(|| "Failed to load device descriptor db")?;
         Self::restore_vmstate(desc_db, fd).with_context(|| "Failed to load snapshot device")?;

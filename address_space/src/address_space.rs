@@ -742,12 +742,22 @@ impl AddressSpace {
         count: u64,
         attr: AddressAttr,
     ) -> Result<()> {
-        let mut buf = Vec::with_capacity(count as usize);
-        let len = src.read_to_end(&mut buf)?;
-        if len as u64 != count {
-            bail!("Short read: expected {} bytes, got {} bytes", count, len);
+        // `count` comes from a peer; read and write in bounded chunks(64 KiB).
+        const CHUNK_SIZE: usize = 1 << 16;
+        let chunk_size = std::cmp::min(count, CHUNK_SIZE as u64) as usize;
+        let mut buf = vec![0u8; chunk_size];
+        let mut written: u64 = 0;
+        while written < count {
+            let len = std::cmp::min(chunk_size as u64, count - written) as usize;
+            src.read_exact(&mut buf[..len])?;
+            let chunk_addr = addr.checked_add(written).with_context(|| {
+                format!("Memory write address overflow: {} + {}", addr.0, written)
+            })?;
+            self.write_bytes(&buf[..len], chunk_addr, attr)?;
+            written += len as u64;
         }
-        self.write_bytes(&buf, addr, attr)
+
+        Ok(())
     }
 
     /// Write a byte slice to memory. Unlike [`AddressSpace::write`], this does

@@ -1152,6 +1152,10 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
     }
 
     fn qcow2_create_snapshot(&mut self, name: String, vm_clock_nsec: u64) -> Result<()> {
+        // The on-disk name size is u16; longer names corrupt the entry.
+        if name.len() > u16::MAX as usize {
+            bail!("Snapshot name is too long: {} bytes", name.len());
+        }
         if self.get_snapshot_by_name(&name) >= 0 {
             bail!("Snapshot {} exists!", name);
         }
@@ -1634,6 +1638,13 @@ impl<T: Clone + 'static> InternalSnapshotOps for Qcow2Driver<T> {
         old_snapshot_name: String,
         new_snapshot_name: String,
     ) -> Result<()> {
+        // The on-disk name size is u16; longer names corrupt the entry.
+        if new_snapshot_name.len() > u16::MAX as usize {
+            bail!(
+                "Snapshot name is too long: {} bytes",
+                new_snapshot_name.len()
+            );
+        }
         if self.get_snapshot_by_name(&new_snapshot_name) != -1 {
             bail!("New snapshot name {} exits!", new_snapshot_name);
         }
@@ -2805,6 +2816,10 @@ mod test {
 
         let mut qcow2_driver = image.create_qcow2_driver(conf);
         assert!(image.write_full_disk(&mut qcow2_driver, 1).is_ok());
+
+        assert!(qcow2_driver
+            .create_snapshot("a".repeat(u16::MAX as usize + 1), 1000)
+            .is_err());
 
         let disk_size_1 = image.get_disk_size().unwrap();
         // Create a snapshot and write full disk again, which will result in copy on write.
