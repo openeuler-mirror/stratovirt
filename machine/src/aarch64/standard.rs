@@ -201,13 +201,24 @@ impl StdMachine {
         let mut locked_vm = vm.lock().unwrap();
         let mut fdt_addr: u64 = 0;
         let vm_state = *locked_vm.base.vm_state.lock().unwrap();
+        let cpus = &locked_vm.base.cpus;
 
-        for (cpu_index, cpu) in locked_vm.base.cpus.iter().enumerate() {
-            if vm_state != VmState::Paused {
+        if vm_state != VmState::Paused {
+            for (cpu_index, cpu) in cpus.iter().enumerate() {
                 cpu.pause()
                     .with_context(|| format!("Failed to pause vcpu{}", cpu_index))?;
             }
 
+            for (cpu_index, cpu) in cpus.iter().enumerate() {
+                if !cpu.is_paused() {
+                    // The reset event is re-armed by the caller, so the VM
+                    // lock is released before retrying.
+                    bail!("Vcpu{} is not paused yet", cpu_index);
+                }
+            }
+        }
+
+        for (cpu_index, cpu) in cpus.iter().enumerate() {
             cpu.hypervisor_cpu.reset_vcpu(cpu.clone())?;
             if cpu_index == 0 {
                 fdt_addr = cpu.arch().lock().unwrap().core_regs().regs.regs[0];

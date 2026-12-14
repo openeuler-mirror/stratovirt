@@ -686,14 +686,16 @@ pub trait MachineExternalInterface: MachineLifecycle + DeviceInterface + Migrate
 /// Machine interface which is exposed to test server.
 pub trait MachineTestInterface: MachineAddressInterface {}
 
-/// Retry interval and overall timeout for pausing the VM.
-const PAUSE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+/// Delay between VM lifecycle retries after releasing the VM lock.
+pub const VM_LIFECYCLE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Overall timeout for pausing the VM.
 const PAUSE_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Pause the VM, retrying until it succeeds or `PAUSE_RETRY_TIMEOUT` elapses.
 ///
 /// Failed attempts leave vCPUs armed in the Paused state so a retry only
-/// waits for their acknowledgement; on timeout, notifying the VM as
+/// checks for their acknowledgement; on timeout, notifying the VM as
 /// `Running` restores them. The VM mutex is released between attempts so a
 /// vCPU blocked in device emulation can make progress.
 ///
@@ -709,7 +711,7 @@ where
         if vm.lock().unwrap().pause() {
             return true;
         }
-        thread::sleep(PAUSE_RETRY_INTERVAL);
+        thread::sleep(VM_LIFECYCLE_RETRY_INTERVAL);
         if now.elapsed() > PAUSE_RETRY_TIMEOUT {
             // Not use resume() to avoid unnecessary qmp event.
             if !vm.lock().unwrap().notify_lifecycle(VmState::Running) {

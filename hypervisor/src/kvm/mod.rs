@@ -30,7 +30,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::{bail, Context, Result};
@@ -662,7 +661,7 @@ impl CPUHypervisorOps for KvmCpu {
             }
             #[cfg(test)]
             {
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(std::time::Duration::from_millis(5));
             }
         }
 
@@ -731,16 +730,6 @@ impl CPUHypervisorOps for KvmCpu {
             }
         }
 
-        // It shall wait for the vCPU pause state from hypervisor exits.
-        let mut sleep_times = 0u32;
-        while !pause_signal.load(Ordering::SeqCst) {
-            if sleep_times >= 20 {
-                bail!(CpuError::StopVcpu("timeout".to_string()));
-            }
-            thread::sleep(Duration::from_millis(5));
-            sleep_times += 1;
-        }
-
         Ok(())
     }
 
@@ -777,7 +766,7 @@ impl CPUHypervisorOps for KvmCpu {
         state: Arc<(Mutex<CpuLifecycleState>, Condvar)>,
     ) -> Result<()> {
         let (cpu_state, cvar) = &*state;
-        let mut need_wait = false;
+        let mut need_kick = false;
         {
             let mut locked_cpu_state = cpu_state.lock().unwrap();
             match *locked_cpu_state {
@@ -788,38 +777,18 @@ impl CPUHypervisorOps for KvmCpu {
                 }
                 _ => {
                     *locked_cpu_state = CpuLifecycleState::Stopping;
-                    need_wait = true;
+                    need_kick = true;
                 }
             }
         }
 
-        if need_wait {
+        if need_kick {
             self.kick_vcpu_thread(task.clone())?;
             // A vCPU parked in ready_for_running()'s condvar wait (Paused)
             // is not woken by the kick signal: the no-op handler runs and the
             // condvar wait retries internally, so it would never observe the
-            // Stopping state and destroy() would time out. Wake it explicitly.
+            // Stopping state. Wake it explicitly.
             cvar.notify_one();
-            let locked_cpu_state = cpu_state.lock().unwrap();
-            let (locked_cpu_state, _) = cvar
-                .wait_timeout_while(locked_cpu_state, Duration::from_millis(100), |state| {
-                    *state != CpuLifecycleState::Stopped
-                })
-                .unwrap();
-            if *locked_cpu_state != CpuLifecycleState::Stopped {
-                return Err(anyhow!(CpuError::DestroyVcpu(format!(
-                    "VCPU still in {:?} state",
-                    *locked_cpu_state
-                ))));
-            }
-        }
-
-        if let Some(handle) = task.lock().unwrap().take() {
-            handle.join().map_err(|_| {
-                anyhow!(CpuError::DestroyVcpu(
-                    "Failed to join VCPU thread".to_string()
-                ))
-            })?;
         }
 
         Ok(())

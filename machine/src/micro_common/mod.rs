@@ -47,7 +47,6 @@ use crate::aarch64::micro::{LayoutEntryType, MEM_LAYOUT};
 use crate::x86_64::micro::{LayoutEntryType, MEM_LAYOUT};
 use crate::{MachineBase, MachineError, MachineOps};
 use block_backend::qcow2::QCOW2_LIST;
-use cpu::CpuLifecycleState;
 #[cfg(target_arch = "x86_64")]
 use devices::sysbus::SysBusDevOps;
 use devices::sysbus::{IRQ_BASE, IRQ_MAX};
@@ -677,11 +676,6 @@ impl MachineLifecycle for LightMachine {
 
     fn reset(&mut self) -> bool {
         // For micro vm, the reboot command is equivalent to the shutdown command.
-        for cpu in self.base.cpus.iter() {
-            let (cpu_state, _) = cpu.state();
-            *cpu_state.lock().unwrap() = CpuLifecycleState::Stopped;
-        }
-
         self.destroy()
     }
 
