@@ -211,21 +211,22 @@ impl MigrationManager {
         let size = if snap_desc.size == 0 {
             if instance.size > max_state_size as u64 {
                 bail!(
-                    "Invalid instance size {} for {:?}",
+                    "Invalid instance size {} for {:?}, max {}",
                     instance.size,
-                    snap_desc.name
+                    snap_desc.name,
+                    max_state_size
                 );
             }
-            instance.size as u32
+            instance.size as usize
         } else {
             info!(
                 "Check {:?} not using serde, size {}",
                 snap_desc.name, snap_desc.size
             );
             // SAFETY: size has been checked in restore_desc_db().
-            snap_desc.size
+            snap_desc.size as usize
         };
-        let mut state_data = vec![0; size as usize];
+        let mut state_data = vec![0; size];
         fd.read_exact(&mut state_data)?;
 
         let mut old_version: u32 = 0;
