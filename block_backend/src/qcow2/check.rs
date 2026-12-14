@@ -203,7 +203,6 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         quite: bool,
         fix: u64,
     ) -> Result<()> {
-        let mut extra_data_dropped: i32 = 0;
         let mut nb_clusters_reduced: i32 = 0;
         let mut nb_snapshots = self.header.nb_snapshots;
 
@@ -240,9 +239,8 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             nb_snapshots,
             fix & FIX_ERRORS != 0,
         ) {
-            Ok((cluster_reduced, data_dropped)) => {
+            Ok(cluster_reduced) => {
                 nb_clusters_reduced += cluster_reduced;
-                extra_data_dropped += data_dropped;
             }
             Err(e) => {
                 res.err_num += 1;
@@ -251,7 +249,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                 bail!("ERROR failed to read the snapshot table: {}", e);
             }
         }
-        res.corruptions += nb_clusters_reduced + extra_data_dropped;
+        res.corruptions += nb_clusters_reduced;
 
         // Update snapshot in header
         // This operations will leaks clusters(extra clusters of snapshot table will be dropped), which will
