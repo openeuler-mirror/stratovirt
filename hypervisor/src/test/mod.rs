@@ -34,8 +34,7 @@ use address_space::{AddressSpace, Listener};
 #[cfg(target_arch = "aarch64")]
 use cpu::CPUFeatures;
 use cpu::{
-    ArchCPU, CPUBootConfig, CPUHypervisorOps, CPUThreadWorker, CpuError, CpuLifecycleState,
-    RegsIndex, CPU,
+    ArchCPU, CPUBootConfig, CPUHypervisorOps, CPUThreadWorker, CpuLifecycleState, RegsIndex, CPU,
 };
 use devices::{pci::MsiVector, IrqManager, LineIrqManager, MsiIrqManager, TriggerMode};
 #[cfg(target_arch = "aarch64")]
@@ -246,9 +245,16 @@ impl CPUHypervisorOps for TestCpu {
     fn pause(
         &self,
         _task: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
-        _state: Arc<(Mutex<CpuLifecycleState>, Condvar)>,
+        state: Arc<(Mutex<CpuLifecycleState>, Condvar)>,
         _pause_signal: Arc<AtomicBool>,
     ) -> Result<()> {
+        let (cpu_state, cvar) = &*state;
+        let mut locked_cpu_state = cpu_state.lock().unwrap();
+        if *locked_cpu_state == CpuLifecycleState::Running {
+            *locked_cpu_state = CpuLifecycleState::Paused;
+            drop(locked_cpu_state);
+            cvar.notify_one();
+        }
         Ok(())
     }
 
@@ -267,29 +273,18 @@ impl CPUHypervisorOps for TestCpu {
     ) -> Result<()> {
         let (cpu_state, cvar) = &*state;
         let mut locked_cpu_state = cpu_state.lock().unwrap();
-        if *locked_cpu_state == CpuLifecycleState::Running {
-            *locked_cpu_state = CpuLifecycleState::Stopping;
-        } else if *locked_cpu_state == CpuLifecycleState::Stopped
-            || *locked_cpu_state == CpuLifecycleState::Paused
-        {
-            return Ok(());
+        match *locked_cpu_state {
+            CpuLifecycleState::Stopped => {}
+            CpuLifecycleState::Created => {
+                *locked_cpu_state = CpuLifecycleState::Stopped;
+            }
+            _ => {
+                *locked_cpu_state = CpuLifecycleState::Stopping;
+                drop(locked_cpu_state);
+                cvar.notify_one();
+            }
         }
-        drop(locked_cpu_state);
-
-        let mut locked_cpu_state = cpu_state.lock().unwrap();
-        locked_cpu_state = cvar
-            .wait_timeout(locked_cpu_state, Duration::from_millis(10))
-            .unwrap()
-            .0;
-
-        if *locked_cpu_state == CpuLifecycleState::Stopped {
-            Ok(())
-        } else {
-            Err(anyhow!(CpuError::DestroyVcpu(format!(
-                "VCPU still in {:?} state",
-                *locked_cpu_state
-            ))))
-        }
+        Ok(())
     }
 }
 

@@ -571,10 +571,32 @@ fn qmp_command_exec(
         (human_monitor_command, human_monitor_command),
         (blockdev_snapshot_internal_sync, blockdev_snapshot_internal_sync),
         (blockdev_snapshot_delete_internal_sync, blockdev_snapshot_delete_internal_sync),
-        (query_vcpu_reg, query_vcpu_reg),
         (query_mem_gpa, query_mem_gpa),
         (tpm_reconnect, tpm_reconnect)
     );
+
+    // Handle query_vcpu_reg outside the macro: pausing vCPUs must wait
+    // without holding the VM lock, and the VM is resumed afterwards.
+    if let QmpCommand::query_vcpu_reg { arguments, id } = &qmp_command {
+        let mut response = Response::create_empty_response();
+        let mut paused = false;
+        if cfg!(target_arch = "aarch64") && is_vm_running(controller) {
+            response = stop(controller);
+            if response.is_error_response() {
+                info!("Failed to stop vcpus for query-vcpu-reg");
+            } else {
+                paused = true;
+            }
+        }
+        if !response.is_error_response() {
+            response = controller.lock().unwrap().query_vcpu_reg(arguments.clone());
+        }
+        if paused && !controller.lock().unwrap().resume() {
+            warn!("Failed to resume VM after query-vcpu-reg");
+        }
+        response.change_id(id.clone());
+        return (serde_json::to_string(&response).unwrap(), shutdown_flag);
+    }
 
     // Handle the Qmp command which macro can't cover
     if id.is_none() {
@@ -674,7 +696,6 @@ fn qmp_command_exec(
             .unwrap()
             .notify_lifecycle(VmState::Running);
     }
-
     // Change response id with input qmp message
     qmp_response.change_id(id);
     (serde_json::to_string(&qmp_response).unwrap(), shutdown_flag)

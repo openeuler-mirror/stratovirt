@@ -141,13 +141,13 @@ pub trait CPUInterface {
     where
         Self: std::marker::Sized;
 
-    /// Make `CPU` lifecycle from `Running` to `Paused`.
+    /// Request `CPU` lifecycle from `Running` to `Paused`.
     fn pause(&self) -> Result<()>;
 
     /// Make `CPU` lifecycle from `Paused` to `Running`.
     fn resume(&self) -> Result<()>;
 
-    /// Make `CPU` lifecycle to `Stopping`, then `Stopped`.
+    /// Request `CPU` lifecycle to `Stopping`, then `Stopped`.
     fn destroy(&self) -> Result<()>;
 
     /// Make `CPU` destroy because of guest inner shutdown.
@@ -202,6 +202,7 @@ pub trait CPUHypervisorOps: Send + Sync {
 
     fn set_hypervisor_exit(&self) -> Result<()>;
 
+    /// Request the vCPU to pause; the vCPU acknowledges by setting `pause_signal`.
     fn pause(
         &self,
         task: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
@@ -222,6 +223,7 @@ pub trait CPUHypervisorOps: Send + Sync {
         Ok(())
     }
 
+    /// Request the vCPU to stop; the vCPU thread sets `Stopped` when it exits.
     fn destroy(
         &self,
         task: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
@@ -341,6 +343,38 @@ impl CPU {
 
     pub fn pause_signal(&self) -> Arc<AtomicBool> {
         self.pause_signal.clone()
+    }
+
+    /// Whether this vCPU has acknowledged the pause request.
+    pub fn is_paused(&self) -> bool {
+        let (cpu_state, _) = &*self.state;
+        match *cpu_state.lock().unwrap() {
+            CpuLifecycleState::Running => false,
+            // Paused means the request is armed; pause_signal means the vCPU
+            // thread has actually reached the paused state.
+            CpuLifecycleState::Paused => self.pause_signal.load(Ordering::SeqCst),
+            CpuLifecycleState::Created
+            | CpuLifecycleState::Stopping
+            | CpuLifecycleState::Stopped => true,
+        }
+    }
+
+    /// Whether this vCPU has reached the stopped state.
+    pub fn is_stopped(&self) -> bool {
+        let (cpu_state, _) = &*self.state;
+        *cpu_state.lock().unwrap() == CpuLifecycleState::Stopped
+    }
+
+    /// Join the vCPU thread after it has stopped.
+    pub fn join(&self) -> Result<()> {
+        if let Some(handle) = self.task.lock().unwrap().take() {
+            handle.join().map_err(|_| {
+                anyhow!(CpuError::DestroyVcpu(
+                    "Failed to join VCPU thread".to_string()
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "aarch64")]
