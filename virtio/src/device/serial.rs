@@ -29,11 +29,11 @@ use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::{
-    gpa_hva_iovec_map, iov_read_object, iov_to_buf, read_config_default, report_virtio_error,
+    gpa_hva_iovec_map, iov_read_object, read_config_default, report_virtio_error, ElemIovec,
     Element, Queue, VirtioBase, VirtioDevice, VirtioError, VirtioInterrupt, VirtioInterruptType,
     VIRTIO_CONSOLE_F_MULTIPORT, VIRTIO_CONSOLE_F_SIZE, VIRTIO_F_VERSION_1, VIRTIO_TYPE_CONSOLE,
 };
-use address_space::{AddressAttr, AddressSpace};
+use address_space::{AddressAttr, AddressSpace, RegionCache};
 use chardev_backend::chardev::{Chardev, ChardevNotifyDevice, ChardevStatus, InputReceiver};
 use machine_manager::{
     config::{ChardevType, VirtioSerialInfo, VirtioSerialPortCfg},
@@ -42,7 +42,7 @@ use machine_manager::{
 };
 use migration::{DeviceStateDesc, MigrationHook, MigrationManager, MigrationStatus, StateTransfer};
 use migration_derive::DescSerde;
-use util::aio::iov_from_buf_direct;
+use util::aio::{iov_discard_front_direct, iov_from_buf_direct, iov_to_buf_direct};
 use util::byte_code::ByteCode;
 use util::gen_base_func;
 use util::loop_context::{
@@ -77,6 +77,8 @@ const VIRTIO_CONSOLE_PORT_NAME: u16 = 7;
 
 const DEFAULT_PORT_QUEUE_SIZE: u16 = 128;
 const DEFAULT_CTRL_QUEUE_SIZE: u16 = 32;
+// Bounds each host allocation for guest output, whatever the descriptor chain size.
+const SERIAL_OUTPUT_CHUNK_SIZE: usize = 4096;
 const CTRL_IN_QUEUE_IDX: usize = 2;
 const CTRL_OUT_QUEUE_IDX: usize = 3;
 const CTRL_QUEUE_INDICES: &[usize] = &[CTRL_IN_QUEUE_IDX, CTRL_OUT_QUEUE_IDX];
@@ -124,6 +126,15 @@ impl VirtioConsoleConfig {
     }
 }
 
+/// Output queue element whose copy into the chardev stopped because the chardev had no room.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingOutput {
+    /// Descriptor index of the element, which stays in the available ring.
+    index: u16,
+    /// Number of bytes of the element already handed to the chardev.
+    offset: u64,
+}
+
 #[derive(Copy, Clone, Default, Serialize, Deserialize)]
 struct PortState {
     /// Number id.
@@ -132,11 +143,14 @@ struct PortState {
     guest_connected: bool,
     /// Whether the host open the serial socket.
     host_connected: bool,
+    /// Absent from snapshots of versions before 0.2.0, hence the default.
+    #[serde(default)]
+    pending_output: Option<PendingOutput>,
 }
 
 /// Status of serial device.
 #[derive(Clone, Default, DescSerde, Serialize, Deserialize)]
-#[desc_version(current_version = "0.1.0")]
+#[desc_version(current_version = "0.2.0")]
 pub struct VirtioSerialState {
     /// Bit mask of features supported by the backend.
     device_features: u64,
@@ -171,6 +185,8 @@ pub struct Serial {
     queue_evts: Arc<Mutex<Vec<Arc<EventFd>>>>,
     /// Whether control queues have been activated before DRIVER_OK.
     ctrl_queues_activated: bool,
+    /// If the queues are deactivated; an output handler which starts after that leaves them alone.
+    deactivated: Arc<AtomicBool>,
 }
 
 impl Serial {
@@ -190,6 +206,7 @@ impl Serial {
             max_nr_ports: serial_cfg.max_ports,
             migrating: Arc::new(AtomicBool::new(false)),
             processing_queue: Arc::new(AtomicBool::new(false)),
+            deactivated: Arc::new(AtomicBool::new(true)),
             queue_evts: Arc::new(Mutex::new(Vec::new())),
             ..Default::default()
         };
@@ -292,6 +309,8 @@ impl VirtioDevice for Serial {
                 queues.len()
             )));
         }
+        // A handler registered below may run at once and must not find the device deactivated.
+        self.deactivated.store(false, Ordering::SeqCst);
 
         for queue_id in 0..queues.len() / 2 {
             // queues[i * 2] (note: i != 1): receiveq(host to guest).
@@ -315,6 +334,7 @@ impl VirtioDevice for Serial {
                 nr,
                 migrating: self.migrating.clone(),
                 processing_queue: self.processing_queue.clone(),
+                deactivated: self.deactivated.clone(),
             };
             if port.is_some() {
                 self.queue_evts.lock().unwrap().append(&mut vec![
@@ -346,10 +366,18 @@ impl VirtioDevice for Serial {
     }
 
     fn deactivate(&mut self) -> Result<()> {
+        // No output handler may leave `pending_output` behind the port reset
+        // below: one which starts from now on stops at once, and one still
+        // running is waited for.
+        self.deactivated.store(true, Ordering::SeqCst);
+        let result = unregister_event_helper(None, &mut self.base.deactivate_evts);
+        while self.processing_queue.load(Ordering::SeqCst) {
+            yield_now();
+        }
         for port in self.ports.lock().unwrap().values() {
             port.lock().unwrap().deactivate();
         }
-        unregister_event_helper(None, &mut self.base.deactivate_evts)?;
+        result?;
         self.queue_evts.lock().unwrap().clear();
         self.ctrl_queues_activated = false;
 
@@ -415,6 +443,7 @@ impl StateTransfer for Serial {
                 nr: locked_port.nr,
                 guest_connected: locked_port.guest_connected,
                 host_connected: locked_port.host_connected,
+                pending_output: locked_port.pending_output,
             });
         }
 
@@ -443,6 +472,7 @@ impl StateTransfer for Serial {
             //    The data issued within the virtual machine will be discarded in `output_handle`. See function `fill_outbuf`.
             locked_port.host_connected = port_state.host_connected;
             locked_port.guest_connected = port_state.guest_connected;
+            locked_port.pending_output = port_state.pending_output;
         }
 
         Ok(())
@@ -504,6 +534,7 @@ pub struct SerialPort {
     host_connected: bool,
     /// The handler used to send control event to guest.
     ctrl_handler: Option<Weak<Mutex<SerialControlHandler>>>,
+    pending_output: Option<PendingOutput>,
 }
 
 impl SerialPort {
@@ -523,6 +554,7 @@ impl SerialPort {
             guest_connected: false,
             host_connected,
             ctrl_handler: None,
+            pending_output: None,
         })
     }
 
@@ -553,6 +585,9 @@ impl SerialPort {
 
     fn deactivate(&mut self) {
         self.guest_connected = false;
+        // The guest resets the queues before the device is activated again, so
+        // an element left half copied must not be resumed then.
+        self.pending_output = None;
     }
 }
 
@@ -573,6 +608,8 @@ struct SerialPortHandler {
     migrating: Arc<AtomicBool>,
     /// If there is a queue in processing.
     processing_queue: Arc<AtomicBool>,
+    /// If the queues are deactivated.
+    deactivated: Arc<AtomicBool>,
 }
 
 /// Handler for queues which are used for control.
@@ -590,6 +627,71 @@ struct SerialControlHandler {
     migrating: Arc<AtomicBool>,
     /// If there is a queue in processing.
     processing_queue: Arc<AtomicBool>,
+}
+
+/// Action the sink of `copy_iovec_in_chunks()` asks for after it was offered a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SinkFlow {
+    /// Take the chunk and ask for the next one.
+    Continue,
+    /// Leave the chunk to be dropped together with the rest of the data.
+    Discard,
+    /// Leave the chunk: the sink has no room for it right now.
+    Pause,
+}
+
+/// Copy the device-readable descriptors `iovec` out of guest memory in chunks
+/// of at most `chunk_size` bytes, handing every chunk to `sink`. The copy
+/// starts at byte `offset` of `iovec`.
+///
+/// The chain is mapped and the bytes before `offset` skipped only once, so the
+/// cost of a chunk does not depend on the number of descriptors. Return the
+/// number of bytes taken by `sink` in this call and the last flow it asked for.
+///
+/// # Arguments
+///
+/// * `mem_space` - Address space of the guest.
+/// * `cache` - Region cache of the queue owning the descriptors.
+/// * `iovec` - Device-readable descriptors, which have been checked in `pop_avail()`.
+/// * `offset` - Number of bytes of `iovec` to skip, e.g. those taken by `sink` in an earlier call.
+/// * `chunk_size` - Maximum size of a single chunk.
+/// * `sink` - Consumer of the chunks, e.g. the chardev.
+fn copy_iovec_in_chunks(
+    mem_space: &Arc<AddressSpace>,
+    cache: &Option<RegionCache>,
+    iovec: &[ElemIovec],
+    offset: u64,
+    chunk_size: usize,
+    mut sink: impl FnMut(Vec<u8>) -> Result<SinkFlow>,
+) -> Result<(u64, SinkFlow)> {
+    let (_, mut mapped_iovec) = gpa_hva_iovec_map(iovec, mem_space, cache)?;
+    let mut total: u64 = 0;
+    let mut flow = SinkFlow::Continue;
+    let mut rest = iov_discard_front_direct(&mut mapped_iovec, offset);
+
+    while let Some(remaining) = rest {
+        let mut chunk = vec![0u8; chunk_size];
+        // SAFETY: iovec has been checked in pop_avail() and mapped_iovec is
+        // translated from it, so every address in it is valid.
+        let size = unsafe { iov_to_buf_direct(remaining, 0, &mut chunk)? } as u64;
+        if size == 0 {
+            break;
+        }
+        // Trim the unused tail of the chunk buffer, so that only guest data reaches the sink.
+        chunk.truncate(size as usize);
+        flow = sink(chunk)?;
+        if flow != SinkFlow::Continue {
+            // A chunk the sink did not take is not counted, so a resumed copy starts with it.
+            break;
+        }
+        total += size;
+        if size < chunk_size as u64 {
+            break;
+        }
+        rest = iov_discard_front_direct(remaining, size);
+    }
+
+    Ok((total, flow))
 }
 
 impl SerialPortHandler {
@@ -618,6 +720,9 @@ impl SerialPortHandler {
         let mut queue_lock = self.output_queue.lock().unwrap();
 
         loop {
+            if self.deactivated.load(Ordering::SeqCst) {
+                break;
+            }
             if let Some(port) = self.port.as_ref() {
                 let locked_port = port.lock().unwrap();
                 let mut locked_cdev = locked_port.chardev.lock().unwrap();
@@ -646,28 +751,55 @@ impl SerialPortHandler {
             if elem.desc_num == 0 {
                 break;
             }
-
             // Discard requests when there is no port using this queue. Popping elements without
             // processing means discarding the request.
             if let Some(port) = self.port.as_ref() {
-                let iovec = elem.out_iovec;
-                let iovec_size = Element::iovec_size(&iovec);
-                let mut buf = vec![0u8; iovec_size as usize];
+                // An element put back because the chardev had no room is popped again:
+                // go on from where its copy stopped.
+                let offset = match port.lock().unwrap().pending_output.take() {
+                    Some(pending) if pending.index == elem.index => pending.offset,
+                    _ => 0,
+                };
+                let iovec_size = Element::iovec_size(&elem.out_iovec);
                 let cache = queue_lock.vring.get_cache();
-                let size = iov_to_buf(&self.mem_space, cache, &iovec, &mut buf[..])? as u64;
-
-                let locked_port = port.lock().unwrap();
-                if locked_port.host_connected {
-                    if let Err(e) = locked_port
-                        .chardev
-                        .lock()
-                        .unwrap()
-                        .fill_outbuf(buf, Some(self.output_queue_evt.clone()))
-                    {
-                        error!("Failed to append elem buffer to chardev with error {:?}", e);
-                    }
+                let output_queue_evt = self.output_queue_evt.clone();
+                let (copied, flow) = copy_iovec_in_chunks(
+                    &self.mem_space,
+                    cache,
+                    &elem.out_iovec,
+                    offset,
+                    SERIAL_OUTPUT_CHUNK_SIZE,
+                    |chunk| {
+                        let locked_port = port.lock().unwrap();
+                        if !locked_port.host_connected {
+                            return Ok(SinkFlow::Discard);
+                        }
+                        let mut locked_cdev = locked_port.chardev.lock().unwrap();
+                        if locked_cdev.outbuf_is_full() {
+                            return Ok(SinkFlow::Pause);
+                        }
+                        if let Err(e) =
+                            locked_cdev.fill_outbuf(chunk, Some(output_queue_evt.clone()))
+                        {
+                            error!("Failed to append elem buffer to chardev with error {:?}", e);
+                            return Ok(SinkFlow::Discard);
+                        }
+                        Ok(SinkFlow::Continue)
+                    },
+                )?;
+                let delivered = offset + copied;
+                if flow == SinkFlow::Pause {
+                    // Give the element back to the queue instead of dropping the rest of
+                    // its data: the top of the loop then stops at the full chardev, and the
+                    // element is popped again to copy on from `delivered`.
+                    queue_lock.vring.push_back();
+                    port.lock().unwrap().pending_output = Some(PendingOutput {
+                        index: elem.index,
+                        offset: delivered,
+                    });
+                    continue;
                 }
-                trace::virtio_serial_output_data(iovec_size, size);
+                trace::virtio_serial_output_data(iovec_size, delivered);
             }
 
             queue_lock.vring.add_used(elem.index, 0).with_context(|| {
@@ -1179,6 +1311,283 @@ impl ChardevNotifyDevice for SerialPort {
 mod tests {
     use super::*;
 
+    // Copying in chunks must hand the sink exactly the guest bytes: chunks of
+    // SERIAL_OUTPUT_CHUNK_SIZE, a short final chunk without zero padding and
+    // data spread over several descriptors. A copy which the sink pauses is
+    // resumed from the number of bytes the sink took.
+    #[test]
+    fn test_copy_iovec_in_chunks() {
+        use address_space::GuestAddress;
+
+        let mem_space = crate::tests::address_space_init();
+        // Two full chunks and a 100-byte tail, split over two descriptors at
+        // an offset that is not a chunk boundary.
+        let data: Vec<u8> = (0..(SERIAL_OUTPUT_CHUNK_SIZE as u64 * 2 + 100))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let split = SERIAL_OUTPUT_CHUNK_SIZE + 123;
+        let base = GuestAddress(0x1000);
+        mem_space
+            .write_bytes(&data, base, AddressAttr::Ram)
+            .unwrap();
+        let iovec = [
+            ElemIovec {
+                addr: base,
+                len: split as u32,
+            },
+            ElemIovec {
+                addr: base.unchecked_add(split as u64),
+                len: (data.len() - split) as u32,
+            },
+        ];
+
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let (total, flow) = copy_iovec_in_chunks(
+            &mem_space,
+            &None,
+            &iovec,
+            0,
+            SERIAL_OUTPUT_CHUNK_SIZE,
+            |chunk| {
+                chunks.push(chunk);
+                Ok(SinkFlow::Continue)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(flow, SinkFlow::Continue);
+        assert_eq!(total, data.len() as u64);
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<usize>>(),
+            vec![SERIAL_OUTPUT_CHUNK_SIZE, SERIAL_OUTPUT_CHUNK_SIZE, 100]
+        );
+        assert_eq!(chunks.concat(), data);
+
+        // The sink takes the first chunk and then has no room for the second one.
+        // Resuming from the bytes it took copies exactly the rest of the data.
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let (copied, flow) = copy_iovec_in_chunks(
+            &mem_space,
+            &None,
+            &iovec,
+            0,
+            SERIAL_OUTPUT_CHUNK_SIZE,
+            |chunk| {
+                if !chunks.is_empty() {
+                    return Ok(SinkFlow::Pause);
+                }
+                chunks.push(chunk);
+                Ok(SinkFlow::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(flow, SinkFlow::Pause);
+        assert_eq!(copied, SERIAL_OUTPUT_CHUNK_SIZE as u64);
+        let (rest, flow) = copy_iovec_in_chunks(
+            &mem_space,
+            &None,
+            &iovec,
+            copied,
+            SERIAL_OUTPUT_CHUNK_SIZE,
+            |chunk| {
+                chunks.push(chunk);
+                Ok(SinkFlow::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(flow, SinkFlow::Continue);
+        assert_eq!(rest, (SERIAL_OUTPUT_CHUNK_SIZE + 100) as u64);
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<usize>>(),
+            vec![SERIAL_OUTPUT_CHUNK_SIZE, SERIAL_OUTPUT_CHUNK_SIZE, 100]
+        );
+        assert_eq!(chunks.concat(), data);
+
+        let mut sink_called = false;
+        let (total, flow) =
+            copy_iovec_in_chunks(&mem_space, &None, &[], 0, SERIAL_OUTPUT_CHUNK_SIZE, |_| {
+                sink_called = true;
+                Ok(SinkFlow::Continue)
+            })
+            .unwrap();
+        assert_eq!(flow, SinkFlow::Continue);
+        assert_eq!(total, 0);
+        assert!(!sink_called);
+    }
+
+    // When the chardev runs out of room in the middle of an element, the element
+    // is given back to the queue and popped again once the chardev has room, so
+    // that no data is lost.
+    #[test]
+    fn test_output_handle_pause_and_resume() {
+        use address_space::GuestAddress;
+        use machine_manager::config::{ChardevConfig, ChardevType, VirtioSerialPortCfg};
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::{QueueConfig, QUEUE_TYPE_SPLIT_VRING};
+
+        let mem_space = crate::tests::address_space_init();
+        let queue_size: u16 = 8;
+        let desc_table = GuestAddress(0x1000);
+        let avail_ring = GuestAddress(0x2000);
+        let used_ring = GuestAddress(0x4000);
+        let data_addr = GuestAddress(0x10000);
+        // A single device-readable descriptor holding three chunks of data.
+        let data: Vec<u8> = (0..(SERIAL_OUTPUT_CHUNK_SIZE * 3) as u64)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        mem_space
+            .write_bytes(&data, data_addr, AddressAttr::Ram)
+            .unwrap();
+        let mut desc = [0u8; 16];
+        LittleEndian::write_u64(&mut desc[0..8], data_addr.0);
+        LittleEndian::write_u32(&mut desc[8..12], data.len() as u32);
+        mem_space
+            .write_bytes(&desc, desc_table, AddressAttr::Ram)
+            .unwrap();
+        // Available ring with flags 0, idx 1 and descriptor 0 as its first chain.
+        let mut avail = [0u8; 6];
+        LittleEndian::write_u16(&mut avail[2..4], 1);
+        mem_space
+            .write_bytes(&avail, avail_ring, AddressAttr::Ram)
+            .unwrap();
+
+        let mut queue_config = QueueConfig::new(queue_size);
+        queue_config.desc_table = desc_table;
+        queue_config.avail_ring = avail_ring;
+        queue_config.used_ring = used_ring;
+        queue_config.size = queue_size;
+        queue_config.ready = true;
+        // SAFETY: the rings are in the RAM of `mem_space`.
+        unsafe {
+            queue_config.addr_cache.desc_table_host = mem_space
+                .get_host_address(desc_table, AddressAttr::Ram)
+                .unwrap();
+            queue_config.addr_cache.avail_ring_host = mem_space
+                .get_host_address(avail_ring, AddressAttr::Ram)
+                .unwrap();
+            queue_config.addr_cache.used_ring_host = mem_space
+                .get_host_address(used_ring, AddressAttr::Ram)
+                .unwrap();
+        }
+        let output_queue = Arc::new(Mutex::new(
+            Queue::new(queue_config, QUEUE_TYPE_SPLIT_VRING).unwrap(),
+        ));
+        assert!(output_queue.lock().unwrap().is_valid(&mem_space));
+
+        // The pipe chardev only buffers its output, and nothing drains the buffer in
+        // this test, so it merely fills up: one of its 128 entries is left free.
+        let pipe_path = TempFile::new().unwrap();
+        let port_cfg = VirtioSerialPortCfg {
+            classtype: "virtserialport".to_string(),
+            id: "serialport".to_string(),
+            chardev: "chardev".to_string(),
+            nr: Some(1),
+        };
+        let pipe_cfg = ChardevConfig {
+            classtype: ChardevType::Pipe {
+                id: "chardev".to_string(),
+                path: pipe_path.as_path().to_str().unwrap().to_string(),
+            },
+        };
+        let port = Arc::new(Mutex::new(SerialPort::new(&port_cfg, pipe_cfg).unwrap()));
+        {
+            let port = port.lock().unwrap();
+            let mut chardev = port.chardev.lock().unwrap();
+            chardev.realize().unwrap();
+            for _ in 0..127 {
+                chardev.fill_outbuf(vec![0], None).unwrap();
+            }
+        }
+
+        let mut handler = SerialPortHandler {
+            input_queue: Arc::new(Mutex::new(
+                Queue::new(QueueConfig::new(queue_size), QUEUE_TYPE_SPLIT_VRING).unwrap(),
+            )),
+            input_queue_evt: Arc::new(EventFd::new(0).unwrap()),
+            output_queue: output_queue.clone(),
+            output_queue_evt: Arc::new(EventFd::new(0).unwrap()),
+            mem_space: mem_space.clone(),
+            interrupt_cb: Arc::new(Box::new(|_, _, _| Ok(()))),
+            driver_features: 1_u64 << VIRTIO_F_VERSION_1,
+            device_broken: Arc::new(AtomicBool::new(false)),
+            port: Some(port.clone()),
+            nr: 1,
+            migrating: Arc::new(AtomicBool::new(false)),
+            processing_queue: Arc::new(AtomicBool::new(false)),
+            deactivated: Arc::new(AtomicBool::new(false)),
+        };
+        let pending_output = || port.lock().unwrap().pending_output;
+
+        // The first chunk takes the last free entry, so the element is given back
+        // to the queue and the port keeps the bytes handed to the chardev so far.
+        handler.output_handle_internal().unwrap();
+        assert_eq!(
+            pending_output(),
+            Some(PendingOutput {
+                index: 0,
+                offset: SERIAL_OUTPUT_CHUNK_SIZE as u64,
+            })
+        );
+        {
+            let mut queue = output_queue.lock().unwrap();
+            assert_eq!(queue.vring.avail_ring_len().unwrap(), 1);
+            assert_eq!(queue.vring.get_used_idx().unwrap(), 0);
+        }
+
+        // While the chardev is still full, the element is left alone.
+        handler.output_handle_internal().unwrap();
+        assert_eq!(
+            pending_output(),
+            Some(PendingOutput {
+                index: 0,
+                offset: SERIAL_OUTPUT_CHUNK_SIZE as u64,
+            })
+        );
+        {
+            let mut queue = output_queue.lock().unwrap();
+            assert_eq!(queue.vring.avail_ring_len().unwrap(), 1);
+            assert_eq!(queue.vring.get_used_idx().unwrap(), 0);
+        }
+
+        // With a chardev that has room, the copy goes on from the second chunk.
+        let file_path = TempFile::new().unwrap();
+        let file_cfg = ChardevConfig {
+            classtype: ChardevType::File {
+                id: "chardev".to_string(),
+                path: file_path.as_path().to_str().unwrap().to_string(),
+            },
+        };
+        let file_chardev = Arc::new(Mutex::new(Chardev::new(file_cfg).unwrap()));
+        file_chardev.lock().unwrap().realize().unwrap();
+        port.lock().unwrap().chardev = file_chardev;
+        handler.output_handle_internal().unwrap();
+        assert_eq!(pending_output(), None);
+        {
+            let mut queue = output_queue.lock().unwrap();
+            assert_eq!(queue.vring.avail_ring_len().unwrap(), 0);
+            assert_eq!(queue.vring.get_used_idx().unwrap(), 1);
+        }
+        assert_eq!(
+            std::fs::read(file_path.as_path()).unwrap(),
+            data[SERIAL_OUTPUT_CHUNK_SIZE..]
+        );
+
+        // A handler which runs once the device is deactivated leaves the queue alone.
+        handler.deactivated.store(true, Ordering::SeqCst);
+        let mut avail = [0u8; 8];
+        LittleEndian::write_u16(&mut avail[2..4], 2);
+        mem_space
+            .write_bytes(&avail, avail_ring, AddressAttr::Ram)
+            .unwrap();
+        handler.output_handle_internal().unwrap();
+        {
+            let mut queue = output_queue.lock().unwrap();
+            assert_eq!(queue.vring.avail_ring_len().unwrap(), 1);
+            assert_eq!(queue.vring.get_used_idx().unwrap(), 1);
+        }
+    }
+
     #[test]
     fn test_set_driver_features() {
         let mut serial = Serial::new(VirtioSerialInfo {
@@ -1271,6 +1680,24 @@ mod tests {
         assert_eq!(read_data, expect_data);
     }
 
+    // Create a serial port whose chardev needs no realize.
+    fn new_serial_port() -> SerialPort {
+        use machine_manager::config::{ChardevConfig, ChardevType, VirtioSerialPortCfg};
+
+        let port_cfg = VirtioSerialPortCfg {
+            classtype: "virtserialport".to_string(),
+            id: "serialport".to_string(),
+            chardev: "chardev".to_string(),
+            nr: Some(1),
+        };
+        let chardev_cfg = ChardevConfig {
+            classtype: ChardevType::Null {
+                id: "chardev".to_string(),
+            },
+        };
+        SerialPort::new(&port_cfg, chardev_cfg).unwrap()
+    }
+
     // Test get/set device state.
     #[test]
     fn test_state_transfer() {
@@ -1284,6 +1711,15 @@ mod tests {
             addr: Some((0, 0)),
         });
         serial.realize().unwrap();
+        let port = Arc::new(Mutex::new(new_serial_port()));
+        serial.ports.lock().unwrap().insert(1, port.clone());
+
+        // A port waiting for room in its chardev is migrated with its offset.
+        let pending = PendingOutput {
+            index: 3,
+            offset: 4096,
+        };
+        port.lock().unwrap().pending_output = Some(pending);
 
         let device_features = serial.base.device_features;
         let driver_features = serial.base.driver_features;
@@ -1294,11 +1730,50 @@ mod tests {
         serial.base.device_features = 0;
         serial.base.driver_features = 0;
         serial.base.broken.store(true, Ordering::SeqCst);
+        port.lock().unwrap().pending_output = None;
 
         // Set and check the device state.
         serial.set_state_mut(&init_state, 0u32).unwrap();
         assert_eq!(device_features, serial.base.device_features);
         assert_eq!(driver_features, serial.base.driver_features);
         assert_eq!(broken, serial.base.broken.load(Ordering::SeqCst));
+        assert_eq!(port.lock().unwrap().pending_output, Some(pending));
+    }
+
+    // A handler of an output queue which is still running while the device is
+    // deactivated may set `pending_output` again: the device waits until it is
+    // over before the port is reset, and a handler which starts later stops.
+    #[test]
+    fn test_deactivate_waits_for_running_handler() {
+        crate::tests::eventloop_init();
+        let mut serial = Serial::new(VirtioSerialInfo {
+            classtype: "virtio-serial-pci".to_string(),
+            id: "serial".to_string(),
+            multifunction: Some(false),
+            max_ports: 1,
+            bus: Some("pcie.0".to_string()),
+            addr: Some((0, 0)),
+        });
+        let port = Arc::new(Mutex::new(new_serial_port()));
+        serial.ports.lock().unwrap().insert(1, port.clone());
+
+        // A handler is running, and, finding a full chardev, it leaves a pending
+        // element behind while the device is deactivated elsewhere.
+        serial.processing_queue.store(true, Ordering::SeqCst);
+        let handling_port = port.clone();
+        let processing_queue = serial.processing_queue.clone();
+        let handler = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            handling_port.lock().unwrap().pending_output = Some(PendingOutput {
+                index: 3,
+                offset: 4096,
+            });
+            processing_queue.store(false, Ordering::SeqCst);
+        });
+
+        serial.deactivate().unwrap();
+        handler.join().unwrap();
+        assert!(serial.deactivated.load(Ordering::SeqCst));
+        assert_eq!(port.lock().unwrap().pending_output, None);
     }
 }
