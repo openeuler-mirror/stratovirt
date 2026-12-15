@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::os::unix::prelude::RawFd;
-use std::sync::{Arc, Barrier, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::{process, thread};
 
 use anyhow::{bail, Result};
@@ -22,7 +22,6 @@ use super::config::IothreadConfig;
 use crate::machine::IOTHREADS;
 use crate::qmp::qmp_schema::IothreadInfo;
 use crate::signal_handler::get_signal;
-use crate::temp_cleaner::TempCleaner;
 use util::loop_context::{
     gen_delete_notifiers, get_notifiers_fds, EventLoopContext, EventLoopManager, EventNotifier,
 };
@@ -38,6 +37,8 @@ pub struct EventLoop {
     main_loop: EventLoopContext,
     /// Used to monitor events of specified device.
     io_threads: HashMap<String, EventLoopContext>,
+    /// A failed spawn leaves only the workers that need to be joined.
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 static GLOBAL_EVENT_LOOP: OnceLock<EventLoop> = OnceLock::new();
@@ -50,24 +51,16 @@ impl EventLoop {
     /// * `iothreads` - refer to `-iothread` params
     pub fn object_init(iothreads: &Option<Vec<IothreadConfig>>) -> Result<()> {
         let mut io_threads = HashMap::new();
-        let cnt = match iothreads {
-            Some(thrs) => thrs.len(),
-            None => 0,
-        };
-        let thread_exit_barrier = Arc::new(Barrier::new(cnt + 1));
-
         if let Some(thrs) = iothreads {
             for thr in thrs {
-                io_threads.insert(
-                    thr.id.clone(),
-                    EventLoopContext::new(thread_exit_barrier.clone()),
-                );
+                io_threads.insert(thr.id.clone(), EventLoopContext::new());
             }
         }
 
         let res = GLOBAL_EVENT_LOOP.set(EventLoop {
-            main_loop: EventLoopContext::new(thread_exit_barrier),
+            main_loop: EventLoopContext::new(),
             io_threads,
+            workers: Mutex::new(Vec::new()),
         });
         if res.is_err() {
             warn!("GLOBAL_EVENT_LOOP has been initialized");
@@ -75,7 +68,7 @@ impl EventLoop {
         }
         let event_loop = GLOBAL_EVENT_LOOP.get().unwrap();
         for (id, ctx) in &event_loop.io_threads {
-            thread::Builder::new().name(id.to_string()).spawn(move || {
+            let worker = thread::Builder::new().name(id.to_string()).spawn(move || {
                 let iothread_info = IothreadInfo {
                     shrink: 0,
                     pid: process::id(),
@@ -84,18 +77,12 @@ impl EventLoop {
                     id: id.to_string(),
                 };
                 IOTHREADS.lock().unwrap().push(iothread_info);
-                while ctx.iothread_run().is_ok() {
-                    // If is_cleaned() is true, it means the main thread will exit.
-                    // So, exit the iothread.
-                    if TempCleaner::is_cleaned() {
-                        break;
-                    }
-                }
+                while !ctx.is_stopping() && ctx.iothread_run().is_ok() {}
                 if let Err(e) = ctx.clean_event_loop() {
                     error!("Failed to clean event loop {:?}", e);
                 }
-                ctx.thread_exit_barrier.wait();
             })?;
+            event_loop.workers.lock().unwrap().push(worker);
         }
 
         Ok(())
@@ -171,16 +158,15 @@ impl EventLoop {
     }
 
     pub fn loop_clean() {
-        EventLoop::kick_iothreads();
         if let Some(event_loop) = GLOBAL_EVENT_LOOP.get() {
-            event_loop.main_loop.thread_exit_barrier.wait();
-        }
-    }
-
-    pub fn kick_iothreads() {
-        if let Some(event_loop) = GLOBAL_EVENT_LOOP.get() {
-            for (_name, io_thread) in event_loop.io_threads.iter() {
-                io_thread.kick();
+            for ctx in event_loop.io_threads.values() {
+                ctx.stop_iothread();
+            }
+            let workers = std::mem::take(&mut *event_loop.workers.lock().unwrap());
+            for worker in workers {
+                if worker.join().is_err() {
+                    error!("IO thread panicked during shutdown");
+                }
             }
         }
     }
