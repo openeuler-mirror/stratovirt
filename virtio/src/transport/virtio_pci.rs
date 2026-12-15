@@ -67,7 +67,6 @@ const VIRTIO_PCI_CLASS_ID_NET: u16 = 0x0280;
 const VIRTIO_PCI_CLASS_ID_BLOCK: u16 = 0x0100;
 const VIRTIO_PCI_CLASS_ID_STORAGE_OTHER: u16 = 0x0180;
 const VIRTIO_PCI_CLASS_ID_COMMUNICATION_OTHER: u16 = 0x0780;
-#[cfg(target_arch = "aarch64")]
 const VIRTIO_PCI_CLASS_ID_DISPLAY_OTHER: u16 = 0x0380;
 const VIRTIO_PCI_CLASS_ID_DISPLAY_VGA: u16 = 0x0300;
 const VIRTIO_PCI_CLASS_ID_OTHERS: u16 = 0x00ff;
@@ -189,9 +188,6 @@ fn get_virtio_class_id(device_type: u32, _device_quirk: Option<VirtioDeviceQuirk
         VIRTIO_TYPE_FS => VIRTIO_PCI_CLASS_ID_STORAGE_OTHER,
         VIRTIO_TYPE_NET => VIRTIO_PCI_CLASS_ID_NET,
         VIRTIO_TYPE_CONSOLE | VIRTIO_TYPE_VSOCK => VIRTIO_PCI_CLASS_ID_COMMUNICATION_OTHER,
-        #[cfg(target_arch = "x86_64")]
-        VIRTIO_TYPE_GPU => VIRTIO_PCI_CLASS_ID_DISPLAY_VGA,
-        #[cfg(target_arch = "aarch64")]
         VIRTIO_TYPE_GPU => {
             if _device_quirk == Some(VirtioDeviceQuirk::VirtioGpuEnableBar0) {
                 return VIRTIO_PCI_CLASS_ID_DISPLAY_VGA;
