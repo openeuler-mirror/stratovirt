@@ -20,6 +20,7 @@ use std::os::unix::prelude::AsRawFd;
 use std::rc::Rc;
 use std::string::String;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use anyhow::{bail, Context, Result};
 #[cfg(target_arch = "x86_64")]
@@ -77,7 +78,7 @@ use machine_manager::event;
 use machine_manager::event_loop::EventLoop;
 use machine_manager::machine::{
     DeviceInterface, MachineAddressInterface, MachineExternalInterface, MachineInterface,
-    MachineLifecycle, MachineTestInterface, MigrateInterface, VmState,
+    MachineLifecycle, MachineTestInterface, MigrateInterface, VmState, VM_LIFECYCLE_RETRY_INTERVAL,
 };
 #[cfg(all(target_env = "ohos", feature = "ohui_srv"))]
 use machine_manager::qmp::qmp_schema::OhuiStatus;
@@ -344,6 +345,7 @@ pub(crate) trait StdMachineOps: AcpiBuilder + MachineOps {
             read_fd(reset_req_fd);
             if let Err(e) = StdMachine::handle_reset_request(&clone_vm) {
                 warn!("Fail to reboot standard VM, {:?}, try again", e);
+                thread::sleep(VM_LIFECYCLE_RETRY_INTERVAL);
                 if reset_req.write(1).is_err() {
                     error!("Failed to send VM reset request");
                 }
@@ -373,6 +375,7 @@ pub(crate) trait StdMachineOps: AcpiBuilder + MachineOps {
             let _ret = pause_req.read();
             if !clone_vm.lock().unwrap().pause() {
                 warn!("VM pause failed, try again");
+                thread::sleep(VM_LIFECYCLE_RETRY_INTERVAL);
                 if pause_req.write(1).is_err() {
                     error!("Failed to send VM pause request");
                 }

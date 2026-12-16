@@ -33,6 +33,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::{Arc, Barrier, Mutex, RwLock, Weak};
+use std::thread;
 #[cfg(feature = "windows_emu_pid")]
 use std::time::Duration;
 
@@ -137,7 +138,9 @@ use machine_manager::config::{
 #[cfg(feature = "virtio_serial")]
 use machine_manager::config::{VirtioSerialInfo, VirtioSerialPortCfg};
 use machine_manager::event_loop::EventLoop;
-use machine_manager::machine::{HypervisorType, MachineInterface, MachineLifecycle, VmState};
+use machine_manager::machine::{
+    HypervisorType, MachineInterface, MachineLifecycle, VmState, VM_LIFECYCLE_RETRY_INTERVAL,
+};
 use machine_manager::mmds::{parse_ipv4, MmdsConfig, MmdsData, MmdsStore, MmdsVersion};
 use machine_manager::notifier::pause_notify;
 use machine_manager::qmp::{qmp_response::Response, qmp_schema};
@@ -360,6 +363,10 @@ impl MachineBase {
         use crate::x86_64::ich9_lpc::SLEEP_CTRL_OFFSET;
 
         let count = data.len() as u64;
+        // Set the BSP to Paused before the sleep register writes shutdown_req,
+        // so it does not execute another guest instruction after this exit.
+        // pause() is request-only and does not wait for the acknowledgement;
+        // the shutdown path stops all vCPUs and joins them afterwards.
         if addr == u64::from(SLEEP_CTRL_OFFSET) {
             if let Err(e) = self.cpus[0].pause() {
                 log::error!("Fail to pause bsp, {:?}", e);
@@ -3320,6 +3327,9 @@ pub trait MachineOps: MachineLifecycle {
             }
         }
         let cpus = &self.machine_base().cpus;
+
+        // Send pause requests to every vCPU first, so no vCPU waits on
+        // another one to be kicked.
         for (cpu_index, cpu) in cpus.iter().enumerate() {
             if let Err(e) = cpu.pause() {
                 if MigrationManager::is_active() {
@@ -3329,6 +3339,17 @@ pub trait MachineOps: MachineLifecycle {
                 // waits for the acknowledgement; a caller that gives up
                 // notifies the VM as Running to restore them.
                 return Err(anyhow!("Failed to pause vcpu{}, {:?}", cpu_index, e));
+            }
+        }
+
+        // Check without waiting. The caller retries after releasing the VM
+        // lock, so a vCPU blocked in device emulation can make progress.
+        for (cpu_index, cpu) in cpus.iter().enumerate() {
+            if !cpu.is_paused() {
+                if MigrationManager::is_active() {
+                    self.active_drive_files()?;
+                }
+                return Err(anyhow!("Vcpu{} is not paused yet", cpu_index));
             }
         }
 
@@ -3397,9 +3418,16 @@ pub trait MachineOps: MachineLifecycle {
     /// * `vm_state` - Vm state.
     fn vm_destroy(&self, vm_state: &mut VmState) -> Result<()> {
         let cpus = &self.machine_base().cpus;
+
         for (cpu_index, cpu) in cpus.iter().enumerate() {
             cpu.destroy()
-                .with_context(|| format!("Failed to destroy vcpu{}", cpu_index))?;
+                .with_context(|| format!("Failed to request destroy vcpu{}", cpu_index))?;
+        }
+
+        for (cpu_index, cpu) in cpus.iter().enumerate() {
+            if !cpu.is_stopped() {
+                return Err(anyhow!("Vcpu{} is not stopped yet", cpu_index));
+            }
         }
 
         *vm_state = VmState::Shutdown;
@@ -3496,7 +3524,20 @@ fn register_shutdown_event(
 fn handle_destroy_request(vm: &Arc<Mutex<dyn MachineOps>>) -> bool {
     let locked_vm = vm.lock().unwrap();
     if !locked_vm.notify_lifecycle(VmState::Shutdown) {
+        // Release the VM lock so vCPUs can finish exiting before retrying.
+        drop(locked_vm);
+        thread::sleep(VM_LIFECYCLE_RETRY_INTERVAL);
         return false;
+    }
+    let cpus = locked_vm.machine_base().cpus.clone();
+    drop(locked_vm);
+
+    // All vCPUs are Stopped at this point; reap their threads without
+    // holding the VM lock.
+    for (cpu_index, cpu) in cpus.iter().enumerate() {
+        if let Err(e) = cpu.join() {
+            error!("Failed to join vcpu{}: {:?}", cpu_index, e);
+        }
     }
 
     info!("vm destroy");

@@ -115,6 +115,7 @@ impl CpuController {
     fn eject_cpu(&mut self, vcpu_id: u8) -> Result<()> {
         let vcpu = self.vcpu_map.get(&vcpu_id).unwrap();
         vcpu.destroy()?;
+        vcpu.join()?;
         self.id_map.insert(vcpu_id, "".to_string());
         Ok(())
     }
