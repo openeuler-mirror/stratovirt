@@ -23,7 +23,7 @@ use crate::x86_64::standard::VENDOR_ID_INTEL;
 use acpi::{AcpiPMTimer, AcpiPmCtrl, AcpiPmEvent};
 use address_space::{AddressSpace, GuestAddress, Region, RegionOps};
 use devices::pci::config::{
-    PciConfig, CLASS_CODE_ISA_BRIDGE, DEVICE_ID, HEADER_TYPE, HEADER_TYPE_BRIDGE,
+    PciConfig, CLASS_CODE_ISA_BRIDGE, DEVICE_ID, HEADER_TYPE, HEADER_TYPE_ENDPOINT,
     HEADER_TYPE_MULTIFUNC, PCI_CONFIG_SPACE_SIZE, SUB_CLASS_CODE, VENDOR_ID,
 };
 use devices::pci::{le_write_u16, le_write_u32, PciDevBase, PciDevOps};
@@ -260,7 +260,7 @@ impl Device for LPCBridge {
         le_write_u16(
             &mut self.base.config.config,
             HEADER_TYPE as usize,
-            u16::from(HEADER_TYPE_BRIDGE | HEADER_TYPE_MULTIFUNC),
+            u16::from(HEADER_TYPE_ENDPOINT | HEADER_TYPE_MULTIFUNC),
         )?;
 
         self.init_sleep_reg()
