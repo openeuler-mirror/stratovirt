@@ -120,6 +120,8 @@ pub fn syscall_whitelist() -> Vec<BpfRule> {
         BpfRule::new(libc::SYS_accept4),
         BpfRule::new(libc::SYS_lseek),
         futex_rule(),
+        // Let the kernel resume interrupted timed waits during vCPU pause.
+        BpfRule::new(libc::SYS_restart_syscall),
         BpfRule::new(libc::SYS_clone),
         BpfRule::new(libc::SYS_clone3),
         BpfRule::new(libc::SYS_exit),
