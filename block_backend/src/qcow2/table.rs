@@ -12,7 +12,7 @@
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use log::info;
 
 use super::ENTRY_BITS;
@@ -169,16 +169,23 @@ impl Qcow2Table {
         (guest_offset >> self.cluster_bits) & (self.l2_size - 1)
     }
 
-    pub fn get_l1_table_entry(&self, guest_offset: u64) -> u64 {
+    pub fn get_l1_table_entry(&self, guest_offset: u64) -> Result<u64> {
         let l1_idx = self.get_l1_table_index(guest_offset);
-        self.l1_table[l1_idx as usize]
+        if l1_idx >= self.l1_table.len() as u64 {
+            bail!(
+                "L1 table index {} out of range (size {})",
+                l1_idx,
+                self.l1_table.len()
+            );
+        }
+        Ok(self.l1_table[l1_idx as usize])
     }
 
     pub fn get_l2_table_cache_entry(
         &mut self,
         guest_offset: u64,
     ) -> Option<&Rc<RefCell<CacheTable>>> {
-        let l1_entry = self.get_l1_table_entry(guest_offset);
+        let l1_entry = self.get_l1_table_entry(guest_offset).ok()?;
         let l2_entry_addr = l1_entry & L1_TABLE_OFFSET_MASK;
         if l2_entry_addr == 0 {
             None
