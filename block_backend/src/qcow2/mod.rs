@@ -570,6 +570,21 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         }
     }
 
+    fn zero_host_cluster(&mut self, addr: u64) -> Result<()> {
+        let cluster_size = self.header.cluster_size();
+        let ret = raw_write_zeroes(
+            self.sync_aio.borrow_mut().file.as_raw_fd(),
+            addr as usize,
+            cluster_size,
+        );
+        if ret < 0 {
+            let zero_buf = vec![0_u8; cluster_size as usize];
+            self.sync_aio.borrow_mut().write_buffer(addr, &zero_buf)?;
+        }
+        self.sync_aio.borrow().metadata_barrier()?;
+        Ok(())
+    }
+
     fn host_offset_for_write(&mut self, guest_offset: u64, nbytes: u64) -> Result<u64> {
         let mut need_check = false;
         let l2_index = self.table.get_l2_table_index(guest_offset);
@@ -581,6 +596,11 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         if Qcow2ClusterType::get_cluster_type(l2_entry) == Qcow2ClusterType::Compressed {
             bail!("Writing compressed clusters is not supported");
         }
+        let cluster_size = self.header.cluster_size();
+        let zero_alloc = l2_entry & QCOW2_OFLAG_ZERO != 0 && l2_entry & L2_TABLE_OFFSET_MASK != 0;
+        // A write covering the whole aligned cluster overwrites every byte, so a
+        // ZeroAlloc cluster does not need to be zeroed before the flag is cleared.
+        let whole_cluster = self.offset_into_cluster(guest_offset) == 0 && nbytes == cluster_size;
         l2_entry &= !QCOW2_OFLAG_ZERO;
         let mut cluster_addr = l2_entry & L2_TABLE_OFFSET_MASK;
         // No zeroing is needed when allocating a new data cluster:
@@ -598,6 +618,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         //    from being flushed to the physical disk. This has no solution unless
         //    every IO is synchronized (equivalent to direct IO).
         // Therefore, zeroing data clusters here is unnecessary.
+        let mut zero_existing_cluster = false;
         if cluster_addr == 0 {
             let new_addr = self.alloc_cluster(1, false)?;
             l2_entry = new_addr | QCOW2_OFFSET_COPIED;
@@ -605,7 +626,11 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         } else if l2_entry & QCOW2_OFFSET_COPIED == 0 {
             // Copy on write for data cluster.
             let new_data_addr = self.alloc_cluster(1, false)?;
-            if nbytes < self.header.cluster_size() {
+            if zero_alloc {
+                if !whole_cluster {
+                    self.zero_host_cluster(new_data_addr)?;
+                }
+            } else if nbytes < cluster_size {
                 let data = self.load_cluster(cluster_addr)?;
                 self.sync_aio
                     .borrow_mut()
@@ -616,6 +641,12 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             l2_entry = new_data_addr | QCOW2_OFFSET_COPIED;
             cluster_addr = new_data_addr & L2_TABLE_OFFSET_MASK;
         } else {
+            // An allocated entry with ZERO set may hold stale on-disk data; the
+            // whole cluster must be zeroed before the flag is cleared unless the
+            // write overwrites the whole cluster.
+            if zero_alloc && !whole_cluster {
+                zero_existing_cluster = true;
+            }
             need_check = true;
         }
 
@@ -625,6 +656,11 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                 cluster_addr,
                 nbytes
             );
+        }
+        // Delay zeroing until after check_overlap: cluster_addr comes from an on-disk
+        // L2 entry and may alias metadata if the image is corrupt.
+        if zero_existing_cluster {
+            self.zero_host_cluster(cluster_addr)?;
         }
         if l2_entry != old_l2_entry {
             self.table
@@ -788,7 +824,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
     /// Write zero data to cluster data as many as possible, and return the total number of
     /// cluster.
     /// Note: the guest offset should align to cluster size.
-    fn zero_in_l2_slice(&mut self, guest_offset: u64, nb_cluster: u64) -> Result<u64> {
+    fn zero_in_l2_slice(&mut self, guest_offset: u64, nb_cluster: u64, unmap: bool) -> Result<u64> {
         // Zero flag is only support by version 3.
         // If this flag is not supported, then  transfer write_zero to discard.
         if self.header.version < 3 {
@@ -812,8 +848,8 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                 bail!("Compressed is not supported");
             }
             let mut new_l2_entry = old_l2_entry;
-            let unmap: bool = entry_type.is_allocated();
-            if unmap {
+            let should_unmap = unmap && entry_type.is_allocated();
+            if should_unmap {
                 new_l2_entry = 0;
             }
             new_l2_entry |= QCOW2_OFLAG_ZERO;
@@ -824,7 +860,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
 
             self.table
                 .update_l2_table(table_entry.clone(), new_l2_index as usize, new_l2_entry)?;
-            if unmap {
+            if should_unmap {
                 self.qcow2_free_cluster(old_l2_entry, &Qcow2DiscardType::Request)?;
             }
         }
@@ -1765,7 +1801,7 @@ impl<T: Clone + Send + Sync> Qcow2Driver<T> {
     }
 
     /// Align to cluster size and write zeroes.
-    fn qcow2_cluster_write_zeroes(&mut self, offset: u64, nbytes: u64) -> Result<()> {
+    fn qcow2_cluster_write_zeroes(&mut self, offset: u64, nbytes: u64, unmap: bool) -> Result<()> {
         // Offset and offset + nbytes should align to cluster size.
         if !is_aligned(self.header.cluster_size(), offset | nbytes) {
             return Ok(());
@@ -1774,7 +1810,7 @@ impl<T: Clone + Send + Sync> Qcow2Driver<T> {
         let mut nb_cluster = bytes_to_clusters(nbytes, self.header.cluster_size())?;
         let mut guest_offset = offset;
         while nb_cluster > 0 {
-            match self.zero_in_l2_slice(guest_offset, nb_cluster) {
+            match self.zero_in_l2_slice(guest_offset, nb_cluster, unmap) {
                 Ok(cleared) => {
                     nb_cluster -= cleared;
                     guest_offset += cleared * self.header.cluster_size();
@@ -2117,7 +2153,7 @@ impl<T: Clone + Send + Sync> BlockDriverOps<T> for Qcow2Driver<T> {
                     error!("Write zero failed: {:?}", e);
                     break;
                 }
-            } else if let Err(e) = self.qcow2_cluster_write_zeroes(offset_start, num) {
+            } else if let Err(e) = self.qcow2_cluster_write_zeroes(offset_start, num, unmap) {
                 error!("Write zero failed: {:?}", e);
                 break;
             }
@@ -3038,6 +3074,138 @@ mod test {
                 assert!(vec_is_zero(&read_buf));
             }
         }
+    }
+
+    #[test]
+    fn test_write_zeroes_unmap() {
+        let path = "/tmp/test_write_zeroes_unmap.qcow2";
+        let cluster_bits = 16;
+        let cluster_size = 1u64 << cluster_bits;
+        let mut image = TestImage::new(path, 24, cluster_bits);
+        let conf = BlockProperty {
+            id: path.to_string(),
+            format: DiskFormat::Qcow2,
+            iothread: None,
+            direct: true,
+            req_align: 512,
+            buf_align: 512,
+            discard: true,
+            write_zeroes: WriteZeroesState::On,
+            l2_cache_size: None,
+            refcount_cache_size: None,
+        };
+        let mut qcow2_driver = image.create_qcow2_driver(conf);
+        let wbuf = vec![0x5a_u8; cluster_size as usize];
+        let partial = vec![0x33_u8; 4 * 1024];
+        let get_entry = |d: &mut Qcow2Driver<()>, off: usize| {
+            let idx = d.table.get_l2_table_index(off as u64) as usize;
+            let l2_table = d.get_table_cluster(off as u64).unwrap();
+            let entry = l2_table.borrow_mut().get_entry_map(idx).unwrap();
+            entry
+        };
+
+        // A cluster shared with a snapshot takes the COW path.
+        qcow2_write(&mut qcow2_driver, &wbuf, 0).unwrap();
+        qcow2_driver.flush().unwrap();
+        qcow2_driver
+            .qcow2_create_snapshot("s1".to_string(), 0)
+            .unwrap();
+        let old_offset = get_entry(&mut qcow2_driver, 0) & L2_TABLE_OFFSET_MASK;
+        assert_ne!(old_offset, 0);
+        qcow2_driver
+            .write_zeroes(0, cluster_size, (), false)
+            .unwrap();
+        assert_eq!(
+            get_entry(&mut qcow2_driver, 0) & L2_TABLE_OFFSET_MASK,
+            old_offset
+        );
+        assert_ne!(get_entry(&mut qcow2_driver, 0) & QCOW2_OFLAG_ZERO, 0);
+        assert_eq!(qcow2_driver.refcount.get_refcount(old_offset).unwrap(), 2);
+
+        // A partial write on the shared zero cluster must zero the COW destination.
+        qcow2_write(&mut qcow2_driver, &partial, 0).unwrap();
+        let mut rbuf = vec![1_u8; cluster_size as usize];
+        qcow2_read(&mut qcow2_driver, &mut rbuf, 0).unwrap();
+        assert!(rbuf[..partial.len()].iter().all(|byte| *byte == 0x33));
+        assert!(vec_is_zero(&rbuf[partial.len()..]));
+        qcow2_driver.flush().unwrap();
+        qcow2_driver.qcow2_apply_snapshot("s1".to_string()).unwrap();
+        qcow2_driver.flush().unwrap();
+        qcow2_read(&mut qcow2_driver, &mut rbuf, 0).unwrap();
+        assert!(rbuf.iter().all(|byte| *byte == 0x5a));
+
+        // An unshared cluster stays allocated without UNMAP and is punched with it.
+        let off = cluster_size as usize;
+        qcow2_write(&mut qcow2_driver, &wbuf, off).unwrap();
+        qcow2_driver.flush().unwrap();
+        let data_offset = get_entry(&mut qcow2_driver, off) & L2_TABLE_OFFSET_MASK;
+        assert_ne!(data_offset, 0);
+        let before = image.get_disk_size().unwrap();
+        qcow2_driver
+            .write_zeroes(off, cluster_size, (), false)
+            .unwrap();
+        assert_eq!(
+            get_entry(&mut qcow2_driver, off) & L2_TABLE_OFFSET_MASK,
+            data_offset
+        );
+        assert_ne!(get_entry(&mut qcow2_driver, off) & QCOW2_OFLAG_ZERO, 0);
+        assert_eq!(qcow2_driver.refcount.get_refcount(data_offset).unwrap(), 1);
+        assert_eq!(image.get_disk_size().unwrap(), before);
+
+        // A partial write on the zero-allocated cluster must zero it in place.
+        qcow2_write(&mut qcow2_driver, &partial, off).unwrap();
+        qcow2_read(&mut qcow2_driver, &mut rbuf, off).unwrap();
+        assert!(rbuf[..partial.len()].iter().all(|byte| *byte == 0x33));
+        assert!(vec_is_zero(&rbuf[partial.len()..]));
+
+        qcow2_driver
+            .write_zeroes(off, cluster_size, (), true)
+            .unwrap();
+        qcow2_driver.flush().unwrap();
+        assert_eq!(get_entry(&mut qcow2_driver, off) & L2_TABLE_OFFSET_MASK, 0);
+        assert_ne!(get_entry(&mut qcow2_driver, off) & QCOW2_OFLAG_ZERO, 0);
+        assert_eq!(qcow2_driver.refcount.get_refcount(data_offset).unwrap(), 0);
+        assert!(image.get_disk_size().unwrap() + cluster_size / 2 < before);
+
+        // A full-cluster write on a zero-allocated cluster needs no zeroing.
+        let full = vec![0x77_u8; cluster_size as usize];
+        qcow2_write(&mut qcow2_driver, &wbuf, off).unwrap();
+        qcow2_driver
+            .write_zeroes(off, cluster_size, (), false)
+            .unwrap();
+        qcow2_write(&mut qcow2_driver, &full, off).unwrap();
+        qcow2_read(&mut qcow2_driver, &mut rbuf, off).unwrap();
+        assert_eq!(rbuf, full);
+        assert_eq!(get_entry(&mut qcow2_driver, off) & QCOW2_OFLAG_ZERO, 0);
+
+        // A full-cluster write on a shared zero cluster skips zeroing the COW target.
+        let cow_off = 2 * cluster_size as usize;
+        qcow2_write(&mut qcow2_driver, &wbuf, cow_off).unwrap();
+        qcow2_driver.flush().unwrap();
+        qcow2_driver
+            .qcow2_create_snapshot("s2".to_string(), 0)
+            .unwrap();
+        let shared_offset = get_entry(&mut qcow2_driver, cow_off) & L2_TABLE_OFFSET_MASK;
+        qcow2_driver
+            .write_zeroes(cow_off, cluster_size, (), false)
+            .unwrap();
+        assert_eq!(
+            qcow2_driver.refcount.get_refcount(shared_offset).unwrap(),
+            2
+        );
+        qcow2_write(&mut qcow2_driver, &full, cow_off).unwrap();
+        qcow2_read(&mut qcow2_driver, &mut rbuf, cow_off).unwrap();
+        assert_eq!(rbuf, full);
+        assert_eq!(get_entry(&mut qcow2_driver, cow_off) & QCOW2_OFLAG_ZERO, 0);
+        assert_ne!(
+            get_entry(&mut qcow2_driver, cow_off) & L2_TABLE_OFFSET_MASK,
+            shared_offset
+        );
+        qcow2_driver.flush().unwrap();
+        qcow2_driver.qcow2_apply_snapshot("s2".to_string()).unwrap();
+        qcow2_driver.flush().unwrap();
+        qcow2_read(&mut qcow2_driver, &mut rbuf, cow_off).unwrap();
+        assert!(rbuf.iter().all(|byte| *byte == 0x5a));
     }
 
     #[test]
