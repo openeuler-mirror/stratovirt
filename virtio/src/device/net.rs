@@ -1809,12 +1809,15 @@ impl Net {
     fn create_taps(&mut self) -> Result<()> {
         let queue_pairs = self.netdev_cfg.queues / 2;
         if !self.netdev_cfg.ifname.is_empty() {
+            self.netdev_cfg.preset_vnet_hdr = None;
+            self.netdev_cfg.preset_offload = None;
             self.taps = create_tap(
                 None,
                 Some(&self.netdev_cfg.ifname),
                 self.netdev_cfg.get_path(),
                 queue_pairs,
                 self.netdev_cfg.macnat,
+                None,
             )
             .with_context(|| "Failed to open tap with file path")?;
         } else if let Some(fds) = self.netdev_cfg.tap_fds.as_mut() {
@@ -1828,8 +1831,15 @@ impl Net {
             }
 
             if created_fds != fds.len() {
-                self.taps = create_tap(Some(fds), None, None, queue_pairs, self.netdev_cfg.macnat)
-                    .with_context(|| "Failed to open tap")?;
+                self.taps = create_tap(
+                    Some(fds),
+                    None,
+                    None,
+                    queue_pairs,
+                    self.netdev_cfg.macnat,
+                    self.netdev_cfg.preset_vnet_hdr,
+                )
+                .with_context(|| "Failed to open tap")?;
             }
         } else {
             self.taps = None;
@@ -1938,6 +1948,7 @@ pub fn create_tap(
     host_dev_path: Option<&str>,
     queue_pairs: u16,
     macnat: bool,
+    preset_vnet_hdr: Option<u32>,
 ) -> Result<Option<Vec<Tap>>> {
     if net_fds.is_none() && host_dev_name.is_none() {
         return Ok(None);
@@ -1946,6 +1957,15 @@ pub fn create_tap(
         error!("Create tap: fd and file_path exist meanwhile (use fd by default)");
     }
 
+    let skip_hdr = net_fds.is_some() && preset_vnet_hdr == Some(NET_HDR_LENGTH as u32);
+    if net_fds.is_some() && !skip_hdr {
+        if let Some(hdr_len) = preset_vnet_hdr {
+            warn!(
+                "preset-vnet-hdr {} does not match expected {}, falling back to TUNSETVNETHDRSZ",
+                hdr_len, NET_HDR_LENGTH
+            );
+        }
+    }
     let mut taps = Vec::with_capacity(queue_pairs as usize);
     for index in 0..queue_pairs {
         let tap = if let Some(fds) = net_fds {
@@ -1968,8 +1988,10 @@ pub fn create_tap(
             )?
         };
 
-        tap.set_hdr_size(NET_HDR_LENGTH as u32)
-            .with_context(|| "Failed to set tap hdr size")?;
+        if !skip_hdr {
+            tap.set_hdr_size(NET_HDR_LENGTH as u32)
+                .with_context(|| "Failed to set tap hdr size")?;
+        }
 
         taps.push(tap);
     }
@@ -2075,9 +2097,18 @@ impl VirtioDevice for Net {
 
         // Using the first tap to test if all the taps have ufo.
         if let Some(tap) = self.taps.as_ref().map(|t| &t[0]) {
-            if !tap.has_ufo() {
-                self.base.device_features &=
-                    !((1 << VIRTIO_NET_F_GUEST_UFO) | (1 << VIRTIO_NET_F_HOST_UFO));
+            let ufo_flags = TUN_F_CSUM | TUN_F_UFO;
+            let skip_ufo = match self.netdev_cfg.preset_offload {
+                Some(flags) => (flags & ufo_flags) == ufo_flags,
+                None => false,
+            };
+            if !skip_ufo {
+                // `has_ufo()` probes via `TUNSETOFFLOAD(CSUM|UFO)`, overwriting any preset offload.
+                self.netdev_cfg.preset_offload = None;
+                if !tap.has_ufo() {
+                    self.base.device_features &=
+                        !((1 << VIRTIO_NET_F_GUEST_UFO) | (1 << VIRTIO_NET_F_HOST_UFO));
+                }
             }
         }
 
@@ -2171,6 +2202,8 @@ impl VirtioDevice for Net {
         let features = self.driver_features(0_u32);
         let flags = get_tap_offload_flags(u64::from(features));
 
+        let skip_offload = self.netdev_cfg.preset_offload == Some(flags);
+
         let mut notify_link_down = false;
         let mut senders = Vec::new();
         let queue_pairs = queue_num / 2;
@@ -2185,15 +2218,18 @@ impl VirtioDevice for Net {
             senders.push(sender);
 
             let tap = self.taps.as_ref().map(|t| t[index].clone());
-            if let Some(tap) = tap.as_ref() {
-                match tap.set_offload(flags) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        error!(
-                            "Failed to set tap offload with flags {}, error {:?}",
-                            flags, e
-                        );
-                        notify_link_down = true;
+            if !skip_offload {
+                if let Some(tap) = tap.as_ref() {
+                    self.netdev_cfg.preset_offload = None;
+                    match tap.set_offload(flags) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            error!(
+                                "Failed to set tap offload with flags {}, error {:?}",
+                                flags, e
+                            );
+                            notify_link_down = true;
+                        }
                     }
                 }
             }
@@ -2239,10 +2275,14 @@ impl VirtioDevice for Net {
             // The features about offload is included in bits 0 to 31.
             let features = self.driver_features(0_u32);
             let flags = get_tap_offload_flags(u64::from(features));
-            if let Some(taps) = &self.taps {
-                for tap in taps.iter() {
-                    tap.set_offload(flags)
-                        .with_context(|| "Failed to set tap offload")?;
+            let skip_offload = self.netdev_cfg.preset_offload == Some(flags);
+            if !skip_offload {
+                if let Some(taps) = &self.taps {
+                    self.netdev_cfg.preset_offload = None;
+                    for tap in taps.iter() {
+                        tap.set_offload(flags)
+                            .with_context(|| "Failed to set tap offload")?;
+                    }
                 }
             }
         } else {
@@ -2390,12 +2430,14 @@ mod tests {
     #[test]
     fn test_net_create_tap() {
         // Test None net_fds and host_dev_name.
-        assert!(create_tap(None, None, None, 16, false).unwrap().is_none());
+        assert!(create_tap(None, None, None, 16, false, None)
+            .unwrap()
+            .is_none());
 
         // Test create tap with net_fds and host_dev_name.
         let net_fds = vec![32, 33];
         let tap_name = "tap0";
-        if let Err(err) = create_tap(Some(&net_fds), Some(tap_name), None, 1, false) {
+        if let Err(err) = create_tap(Some(&net_fds), Some(tap_name), None, 1, false, None) {
             let err_msg = "Failed to create tap, index is 0".to_string();
             assert_eq!(err.to_string(), err_msg);
         } else {
@@ -2403,7 +2445,7 @@ mod tests {
         }
 
         // Test create tap with empty net_fds.
-        if let Err(err) = create_tap(Some(&vec![]), None, None, 1, false) {
+        if let Err(err) = create_tap(Some(&vec![]), None, None, 1, false, None) {
             let err_msg = "Failed to get fd from index 0".to_string();
             assert_eq!(err.to_string(), err_msg);
         } else {
@@ -2411,7 +2453,7 @@ mod tests {
         }
 
         // Test create tap with tap_name which is not exist.
-        if let Err(err) = create_tap(None, Some("the_tap_is_not_exist"), None, 1, false) {
+        if let Err(err) = create_tap(None, Some("the_tap_is_not_exist"), None, 1, false, None) {
             let err_msg =
                 "Failed to create tap with name the_tap_is_not_exist, index is 0".to_string();
             assert_eq!(err.to_string(), err_msg);
