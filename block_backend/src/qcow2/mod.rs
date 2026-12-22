@@ -56,8 +56,8 @@ use machine_manager::event_loop::EventLoop;
 use machine_manager::qmp::qmp_schema::SnapshotInfo;
 use util::{
     aio::{
-        get_iov_size, iovec_write_zero, iovecs_split, raw_write_zeroes, Aio, AioCb, AioEngine,
-        Iovec, OpCode,
+        get_iov_size, iovec_write_zero, iovecs_split, raw_discard, raw_write_zeroes, Aio, AioCb,
+        AioEngine, Iovec, OpCode,
     },
     num_ops::{div_round_up, ranges_overlap, round_down, round_up},
     offset_of,
@@ -260,6 +260,34 @@ impl SyncAioInfo {
         self.file.sync_all()?;
         Ok(())
     }
+}
+
+/// Clear a newly allocated host range to zero, preferring to punch a hole so
+/// the blocks are released without allocating full host clusters. Fall back to
+/// ZERO_RANGE, then to explicit zero writes.
+pub(crate) fn clear_host_range(
+    sync_aio: &Rc<RefCell<SyncAioInfo>>,
+    cluster_size: u64,
+    addr: u64,
+    size: u64,
+) -> Result<()> {
+    let ret = raw_discard(sync_aio.borrow_mut().file.as_raw_fd(), addr as usize, size);
+    if ret < 0 {
+        let ret = raw_write_zeroes(sync_aio.borrow_mut().file.as_raw_fd(), addr as usize, size);
+        if ret < 0 {
+            let zero_buf = vec![0_u8; cluster_size as usize];
+            let mut offset = addr;
+            let end = addr + size;
+            while offset < end {
+                let len = std::cmp::min(cluster_size, end - offset);
+                sync_aio
+                    .borrow_mut()
+                    .write_buffer(offset, &zero_buf[..len as usize])?;
+                offset += len;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct Qcow2Driver<T: Clone + 'static> {
@@ -987,22 +1015,9 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         // avoids leaving the tail cluster's i_size uncommitted.
         self.sync_aio.borrow().preallocate_file_size(addr + size)?;
         if write_zero {
-            let ret = raw_write_zeroes(
-                self.sync_aio.borrow_mut().file.as_raw_fd(),
-                addr as usize,
-                size,
-            );
-            if ret < 0 {
-                let zero_buf = vec![0_u8; self.header.cluster_size() as usize];
-                for i in 0..clusters {
-                    let offset = addr + i * self.header.cluster_size();
-                    self.sync_aio.borrow_mut().write_buffer(offset, &zero_buf)?;
-                }
-            }
-            // Flush the write-zero (fallocate) above. For a recycled cluster
-            // (within committed i_size) preallocate_file_size was a no-op; for a
-            // tail-extending cluster it already fsynced, making this redundant
-            // but harmless.
+            clear_host_range(&self.sync_aio, self.header.cluster_size(), addr, size)?;
+            // Flush extent-map changes above. preallocate_file_size only syncs
+            // i_size before the fallocate, so the barrier is still required.
             self.sync_aio.borrow().metadata_barrier()?;
         }
         Ok(addr)
