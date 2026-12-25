@@ -427,7 +427,7 @@ macro_rules! int_trait_impl {
     )*)
 }
 
-int_trait_impl!(Num for u8 u16 usize);
+int_trait_impl!(Num for u8 u16 u32 usize);
 
 ///  Parse a string to a number, decimal and hexadecimal numbers supported now.
 ///

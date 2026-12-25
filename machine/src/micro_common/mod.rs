@@ -47,7 +47,6 @@ use crate::aarch64::micro::{LayoutEntryType, MEM_LAYOUT};
 use crate::x86_64::micro::{LayoutEntryType, MEM_LAYOUT};
 use crate::{MachineBase, MachineError, MachineOps};
 use block_backend::qcow2::QCOW2_LIST;
-use cpu::CpuLifecycleState;
 #[cfg(target_arch = "x86_64")]
 use devices::sysbus::SysBusDevOps;
 use devices::sysbus::{IRQ_BASE, IRQ_MAX};
@@ -677,11 +676,6 @@ impl MachineLifecycle for LightMachine {
 
     fn reset(&mut self) -> bool {
         // For micro vm, the reboot command is equivalent to the shutdown command.
-        for cpu in self.base.cpus.iter() {
-            let (cpu_state, _) = cpu.state();
-            *cpu_state.lock().unwrap() = CpuLifecycleState::Stopped;
-        }
-
         self.destroy()
     }
 
@@ -1177,7 +1171,7 @@ impl DeviceInterface for LightMachine {
             }
         } else if let Some(if_name) = args.if_name {
             netdev_cfg.ifname = if_name.clone();
-            if create_tap(None, Some(&if_name), None, 1, netdev_cfg.macnat).is_err() {
+            if create_tap(None, Some(&if_name), None, 1, netdev_cfg.macnat, None).is_err() {
                 return Response::create_error_response(
                     qmp_schema::QmpErrorClass::GenericError(
                         "Tap device already in use".to_string(),

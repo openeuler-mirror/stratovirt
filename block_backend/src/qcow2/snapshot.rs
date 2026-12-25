@@ -121,14 +121,13 @@ impl InternalSnapshot {
         addr: u64,
         nb_snapshots: u32,
         repair: bool,
-    ) -> Result<(i32, i32)> {
-        let mut extra_data_dropped: i32 = 0;
+    ) -> Result<i32> {
         let mut clusters_reduced: i32 = 0;
 
         if nb_snapshots == 0 {
             self.nb_snapshots = 0;
             self.snapshots.clear();
-            return Ok((clusters_reduced, extra_data_dropped));
+            return Ok(clusters_reduced);
         }
 
         if addr == 0 || !is_aligned(self.cluster_size, addr) {
@@ -139,7 +138,9 @@ impl InternalSnapshot {
         }
 
         for i in 0..nb_snapshots {
-            let offset = addr + self.snapshot_size;
+            let offset = addr
+                .checked_add(self.snapshot_size)
+                .with_context(|| format!("Snapshot table offset overflow: {:#x}", addr))?;
 
             let mut pos: usize = 0;
             let header_size = size_of::<QcowSnapshotHeader>();
@@ -152,16 +153,13 @@ impl InternalSnapshot {
             pos += header_size;
 
             let extra_size = header.extra_date_size as usize;
+            // The extra length positions the id/name; reject unknown sizes.
             if ![SNAPSHOT_EXTRA_DATA_LEN_16, SNAPSHOT_EXTRA_DATA_LEN_24].contains(&extra_size) {
-                if !repair {
-                    bail!("Too much extra metadata in snapshot table entry {}", i);
-                }
-                let err_msg = format!(
-                    "Discarding too much extra metadata in snapshot table entry {}, {} > {}",
-                    i, extra_size, SNAPSHOT_EXTRA_DATA_LEN_24
+                bail!(
+                    "Too much extra metadata in snapshot table entry {}: {}",
+                    i,
+                    extra_size
                 );
-                println!("{:?}", err_msg);
-                extra_data_dropped += 1;
             }
             let mut extra_buf = vec![0_u8; extra_size];
             self.sync_aio
@@ -231,7 +229,7 @@ impl InternalSnapshot {
             }
         }
 
-        Ok((clusters_reduced, extra_data_dropped))
+        Ok(clusters_reduced)
     }
 }
 

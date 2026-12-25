@@ -112,7 +112,9 @@ impl StateTransfer for PciHostRoot {
         let pci_host_root: PciHostRootState = serde_json::from_slice(state)
             .with_context(|| MigrationError::FromBytesError("PciHostRootState"))?;
 
-        self.base.set_pci_state(&pci_host_root.pci_state);
+        self.base
+            .set_pci_state(&pci_host_root.pci_state)
+            .with_context(|| "Failed to restore pci host root config state")?;
 
         Ok(())
     }

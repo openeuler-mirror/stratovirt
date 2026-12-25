@@ -77,6 +77,7 @@ const HANDLE_TIMEOUT_MS: u64 = 2;
 const USB_HOST_BUFFER_LEN: usize = 12 * 1024;
 const USBHOST_ADDR_MAX: i64 = 127;
 const USBHOST_DEV_MEM_SIZE: usize = 1 << 20;
+const USBHOST_XFER_SIZE_LIMIT: u64 = 1 << 24;
 
 pub const USBHOST_ADD_RESP: u32 = 0;
 
@@ -134,9 +135,16 @@ impl UsbHostRequest {
         }
     }
 
-    pub fn setup_data_buffer(&mut self, dev_mem: &Option<Arc<UsbDevMem>>) {
+    pub fn setup_data_buffer(&mut self, dev_mem: &Option<Arc<UsbDevMem>>) -> Result<()> {
         let mut locked_packet = self.packet.lock().unwrap();
         let size = locked_packet.get_iovecs_size();
+        if size > USBHOST_XFER_SIZE_LIMIT {
+            bail!(
+                "Transfer size {} exceeds the limit {}",
+                size,
+                USBHOST_XFER_SIZE_LIMIT
+            );
+        }
         let data_buffer;
 
         match dev_mem {
@@ -147,7 +155,12 @@ impl UsbHostRequest {
                 data_buffer = unsafe { std::slice::from_raw_parts_mut(mem.as_mut_ptr(), mem.len) };
             }
             _ => {
-                self.buffer = Some(vec![0; size as usize]);
+                let mut buffer = Vec::new();
+                if buffer.try_reserve_exact(size as usize).is_err() {
+                    bail!("Failed to reserve {} bytes for usb host transfer", size);
+                }
+                buffer.resize(size as usize, 0);
+                self.buffer = Some(buffer);
                 data_buffer = self.buffer.as_mut().unwrap().as_mut();
             }
         }
@@ -155,6 +168,7 @@ impl UsbHostRequest {
         if locked_packet.pid as u8 == USB_TOKEN_OUT {
             locked_packet.transfer_packet(data_buffer, size as usize);
         }
+        Ok(())
     }
 
     pub fn setup_ctrl_buffer(&mut self, data_buf: &[u8], device_req: &UsbDeviceRequest) {
@@ -697,8 +711,10 @@ impl UsbHost {
 
         let num_interface = match self.libdev.as_ref().unwrap().active_config_descriptor() {
             Ok(conf) => {
-                self.ifs_num = conf.num_interfaces();
-                conf.num_interfaces()
+                // The interfaces of the device are tracked in arrays of USB_MAX_INTERFACES
+                // entries, so interfaces beyond that are ignored.
+                self.ifs_num = std::cmp::min(conf.num_interfaces(), USB_MAX_INTERFACES as u8);
+                self.ifs_num
             }
             Err(e) => {
                 warn!(
@@ -771,7 +787,18 @@ impl UsbHost {
             if intf_desc.is_none() {
                 continue;
             }
-            let alt = self.base.altsetting[intf_desc.as_ref().unwrap().interface_number() as usize];
+            // The interface number comes from the descriptor of the host device and is used as
+            // an index into arrays of USB_MAX_INTERFACES entries, so ignore interfaces beyond
+            // that.
+            let iface_num = intf_desc.as_ref().unwrap().interface_number();
+            if u32::from(iface_num) >= USB_MAX_INTERFACES {
+                error!(
+                    "Interface number {} of the host device exceeds the limit {}",
+                    iface_num, USB_MAX_INTERFACES
+                );
+                continue;
+            }
+            let alt = self.base.altsetting[iface_num as usize];
             if alt != 0 {
                 if alt >= intf.descriptors().count() as u32 {
                     error!(
@@ -835,7 +862,12 @@ impl UsbHost {
                 usb_ep.halted = false;
 
                 if let Some(extra) = ep.extra() {
-                    if extra[1] == USB_DT_ENDPOINT_COMPANION && extra[0] == USB_DT_SS_EP_COMP_SIZE {
+                    // The extra data comes from the host device. The fourth byte is read when
+                    // it holds an endpoint companion descriptor, so it must be long enough.
+                    if extra.len() >= 4
+                        && extra[1] == USB_DT_ENDPOINT_COMPANION
+                        && extra[0] == USB_DT_SS_EP_COMP_SIZE
+                    {
                         usb_ep.set_max_streams(extra[3]);
                     }
                 }
@@ -979,7 +1011,7 @@ impl UsbHost {
         trace::usb_host_set_interface(self.config.hostbus, self.config.hostaddr, iface, alt);
         self.clear_iso_queues();
 
-        if iface > USB_MAX_INTERFACES as u16 {
+        if iface >= USB_MAX_INTERFACES as u16 {
             packet.status = UsbPacketStatus::Stall;
             return;
         }
@@ -1671,7 +1703,20 @@ impl UsbDevice for UsbHost {
                     host_transfer,
                     false,
                 )));
-                node.value.setup_data_buffer(&self.devmem);
+                if let Err(e) = node.value.setup_data_buffer(&self.devmem) {
+                    free_host_transfer(host_transfer);
+                    error!("Failed to setup bulk data buffer, err {:?}", e);
+                    let mut locked_packet = packet.lock().unwrap();
+                    locked_packet.status = UsbPacketStatus::IoError;
+                    trace::usb_host_req_complete(
+                        self.config.hostbus,
+                        self.config.hostaddr,
+                        &*locked_packet as *const UsbPacket as u64,
+                        &locked_packet.status,
+                        locked_packet.actual_length as usize,
+                    );
+                    return;
+                }
 
                 if packet.lock().unwrap().pid as u8 != USB_TOKEN_OUT {
                     ep_number |= USB_DIRECTION_DEVICE_TO_HOST;
@@ -1696,7 +1741,20 @@ impl UsbDevice for UsbHost {
                     host_transfer,
                     false,
                 )));
-                node.value.setup_data_buffer(&self.devmem);
+                if let Err(e) = node.value.setup_data_buffer(&self.devmem) {
+                    free_host_transfer(host_transfer);
+                    error!("Failed to setup interrupt data buffer, err {:?}", e);
+                    let mut locked_packet = packet.lock().unwrap();
+                    locked_packet.status = UsbPacketStatus::IoError;
+                    trace::usb_host_req_complete(
+                        self.config.hostbus,
+                        self.config.hostaddr,
+                        &*locked_packet as *const UsbPacket as u64,
+                        &locked_packet.status,
+                        locked_packet.actual_length as usize,
+                    );
+                    return;
+                }
 
                 if packet.lock().unwrap().pid as u8 != USB_TOKEN_OUT {
                     ep_number |= USB_DIRECTION_DEVICE_TO_HOST;

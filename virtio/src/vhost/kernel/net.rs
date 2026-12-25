@@ -155,6 +155,7 @@ impl VirtioDevice for Net {
             self.netdev_cfg.get_path(),
             queue_pairs,
             self.netdev_cfg.macnat,
+            None,
         )
         .with_context(|| "Failed to create tap for vhost net")?;
         self.backends = Some(backends);

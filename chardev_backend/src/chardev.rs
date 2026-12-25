@@ -51,6 +51,7 @@ use util::unix::limit_permission;
 const BUF_QUEUE_SIZE: usize = 128;
 const LOG_ROTATE_SIZE_MAX: u64 = 100 * 1024 * 1024;
 const LOG_ROTATE_COUNT_MAX: u32 = 7;
+const REDIRECT_LOG_MAX_LINE_SIZE: usize = 4 * 1024 * 1024;
 
 type PipeFile = Arc<Mutex<File>>;
 
@@ -716,7 +717,16 @@ fn get_socket_notifier(chardev: Arc<Mutex<Chardev>>) -> Option<EventNotifier> {
     let event_handler: Rc<NotifierCallback> = Rc::new(move |_, _| {
         let mut locked_chardev = cloned_chardev.lock().unwrap();
 
-        let stream = locked_chardev.listener.as_ref().unwrap().accept().unwrap();
+        let stream = match locked_chardev.listener.as_ref().unwrap().accept() {
+            Ok(stream) => stream,
+            Err(e) => {
+                error!(
+                    "Failed to accept chardev '{}' connection: {:?}",
+                    locked_chardev.id, e
+                );
+                return None;
+            }
+        };
         let connection_info = stream.link_description();
         info!(
             "Chardev \'{}\' event, connection opened: {}",
@@ -1062,6 +1072,10 @@ impl RedirectToLog {
                         buffer.clear();
                     } else {
                         buffer.push(ch);
+                        if buffer.len() > REDIRECT_LOG_MAX_LINE_SIZE {
+                            info!("{}", String::from_utf8_lossy(&buffer));
+                            buffer.clear();
+                        }
                     }
                 }
                 if !buffer.is_empty() {

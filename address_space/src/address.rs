@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use util::num_ops::{round_down, round_up};
 
-#[derive(PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AddressAttr {
     Ram,
     MMIO,

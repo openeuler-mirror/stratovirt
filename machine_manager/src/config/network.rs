@@ -15,6 +15,7 @@ use std::os::unix::io::RawFd;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{ArgAction, Parser};
 use serde::{Deserialize, Serialize};
+use util::num_ops::str_to_num;
 
 use super::error::ConfigError;
 use super::{get_pci_df, parse_bool, str_slip_to_clap, valid_id, valid_virtqueue_size};
@@ -51,6 +52,10 @@ pub struct NetDevcfg {
     pub chardev: Option<String>,
     #[arg(long, default_value = "off", value_parser = parse_bool, action = ArgAction::Append)]
     pub macnat: bool,
+    #[arg(long = "preset-vnet-hdr")]
+    pub preset_vnet_hdr: Option<u32>,
+    #[arg(long = "preset-offload", value_parser = str_to_num::<u32>)]
+    pub preset_offload: Option<u32>,
 }
 
 impl NetDevcfg {
@@ -120,6 +125,8 @@ impl Default for NetDevcfg {
             queues: 2,
             chardev: None,
             macnat: false,
+            preset_vnet_hdr: None,
+            preset_offload: None,
         }
     }
 }
@@ -139,6 +146,19 @@ impl ConfigCheck for NetDevcfg {
 
         if (self.vhost_kernel || self.netdev_type != "tap") && self.macnat {
             bail!("macnat doesn't support vhost or vhost-user");
+        }
+
+        if self.preset_vnet_hdr.is_some() || self.preset_offload.is_some() {
+            if self.vhost_kernel
+                || self.netdev_type != "tap"
+                || self.tap_fds.is_none()
+                || !self.ifname.is_empty()
+            {
+                bail!("preset-vnet-hdr and preset-offload require virtio-net tap configured with fd/fds only");
+            }
+            if self.preset_vnet_hdr == Some(0) {
+                bail!("preset-vnet-hdr must be greater than 0");
+            }
         }
 
         is_netdev_queues_valid(self.queues)?;
@@ -280,6 +300,8 @@ pub fn get_netdev_config(args: Box<qmp_schema::NetDevAddArgument>) -> Result<Net
         queues,
         chardev: args.chardev,
         macnat: args.macnat.unwrap_or_default(),
+        preset_vnet_hdr: None,
+        preset_offload: None,
     };
 
     if let Some(tap_fd) = args.fd {
@@ -466,6 +488,29 @@ mod tests {
             .is_err());
         assert!(vm_config.add_netdev("tap,id=eth10,queues=0").is_err());
         assert!(vm_config.add_netdev("tap,id=eth10,queues=17").is_err());
+
+        // Test4: explicit tap preset options.
+        assert!(vm_config
+            .add_netdev("tap,id=eth11,fd=4,preset-vnet-hdr=12,preset-offload=0x17")
+            .is_ok());
+        let eth11 = vm_config.netdevs.get("eth11").unwrap();
+        assert_eq!(eth11.preset_vnet_hdr, Some(12));
+        assert_eq!(eth11.preset_offload, Some(0x17));
+        assert!(vm_config
+            .add_netdev("tap,id=eth12,fds=4:5,preset-vnet-hdr=12,preset-offload=23")
+            .is_ok());
+        assert!(vm_config
+            .add_netdev("tap,id=eth13,ifname=tap0,preset-vnet-hdr=12")
+            .is_err());
+        assert!(vm_config
+            .add_netdev("tap,id=eth14,fd=4,vhost=on,preset-offload=0x17")
+            .is_err());
+        assert!(vm_config
+            .add_netdev("vhost-user,id=eth15,preset-offload=0x17")
+            .is_err());
+        assert!(vm_config
+            .add_netdev("tap,id=eth16,fd=4,preset-vnet-hdr=0")
+            .is_err());
     }
 
     #[test]

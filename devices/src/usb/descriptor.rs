@@ -10,6 +10,7 @@
 // NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 // See the Mulan PSL v2 for more details.
 
+use std::mem::size_of;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -24,6 +25,8 @@ const USB_DESCRIPTOR_INDEX_MASK: u32 = 0xff;
 // The max length of the string descriptor is 255.
 // And the header occupies 2 bytes, and each character occupies 2 bytes.
 const USB_STRING_MAX_LEN: usize = 126;
+// The alternate settings of an interface are tracked in a mask of this many bits.
+const USB_MAX_ALT_SETTINGS: u32 = 128;
 
 /// USB device descriptor for transfer
 #[allow(non_snake_case)]
@@ -165,6 +168,280 @@ impl ByteCode for UsbSuperSpeedEndpointCompDescriptor {}
 pub struct UsbDescDevice {
     pub device_desc: UsbDeviceDescriptor,
     pub configs: Vec<Arc<UsbDescConfig>>,
+}
+
+/// Name of the interface described by the descriptor, used in error messages.
+fn iface_name(desc: &UsbInterfaceDescriptor) -> String {
+    format!(
+        "interface {} alternate setting {}",
+        desc.bInterfaceNumber, desc.bAlternateSetting
+    )
+}
+
+/// Validate a string index referenced by a descriptor.
+fn validate_string_index(index: u8, strings: &[String]) -> Result<()> {
+    if index != 0 && usize::from(index) >= strings.len() {
+        bail!(
+            "The string index {} is out of the string table of {} entries",
+            index,
+            strings.len()
+        );
+    }
+    Ok(())
+}
+
+fn validate_endpoint(ep: &UsbDescEndpoint) -> Result<()> {
+    let desc = &ep.endpoint_desc;
+    let address = desc.bEndpointAddress;
+    if desc.bLength != USB_DT_ENDPOINT_SIZE || desc.bDescriptorType != USB_DT_ENDPOINT {
+        bail!(
+            "The descriptor of endpoint {:#04x} has bLength {} and bDescriptorType {}",
+            address,
+            desc.bLength,
+            desc.bDescriptorType
+        );
+    }
+    if address & USB_ENDPOINT_ADDRESS_NUMBER_MASK == 0 {
+        bail!(
+            "The endpoint address {:#04x} has endpoint number 0",
+            address
+        );
+    }
+    // Bits 7 to 2 of bmAttributes are reserved for all the transfer types except isochronous.
+    if desc.bmAttributes & USB_ENDPOINT_ATTR_TRANSFER_TYPE_MASK != USB_ENDPOINT_ATTR_ISOC
+        && desc.bmAttributes & !USB_ENDPOINT_ATTR_TRANSFER_TYPE_MASK != 0
+    {
+        bail!(
+            "The reserved bits of bmAttributes {:#04x} of endpoint {:#04x} are set",
+            desc.bmAttributes,
+            address
+        );
+    }
+    // The endpoint extra may hold an endpoint companion descriptor, which is followed by class
+    // specific descriptors.
+    let extra = &ep.extra;
+    if !extra.is_empty()
+        && (extra.len() < usize::from(USB_DT_SS_EP_COMP_SIZE)
+            || extra[0] != USB_DT_SS_EP_COMP_SIZE
+            || extra[1] != USB_DT_ENDPOINT_COMPANION)
+    {
+        bail!(
+            "The extra data of endpoint {:#04x} does not start with a complete endpoint companion \
+             descriptor",
+            address
+        );
+    }
+    Ok(())
+}
+
+fn validate_interface(iface: &UsbDescIface, strings: &[String]) -> Result<()> {
+    let desc = &iface.interface_desc;
+    if desc.bLength != USB_DT_INTERFACE_SIZE || desc.bDescriptorType != USB_DT_INTERFACE {
+        bail!(
+            "The descriptor of {} has bLength {} and bDescriptorType {}",
+            iface_name(desc),
+            desc.bLength,
+            desc.bDescriptorType
+        );
+    }
+    if usize::from(desc.bNumEndpoints) != iface.endpoints.len() {
+        bail!(
+            "The {} declares {} endpoints but provides {}",
+            iface_name(desc),
+            desc.bNumEndpoints,
+            iface.endpoints.len()
+        );
+    }
+    validate_string_index(desc.iInterface, strings)
+        .with_context(|| format!("Invalid string index of {}", iface_name(desc)))?;
+
+    let mut addresses = Vec::new();
+    for ep in &iface.endpoints {
+        validate_endpoint(ep)
+            .with_context(|| format!("Invalid endpoint descriptor of {}", iface_name(desc)))?;
+        let address = ep.endpoint_desc.bEndpointAddress;
+        if addresses.contains(&address) {
+            bail!(
+                "The endpoint {:#04x} is described more than once in the {}",
+                address,
+                iface_name(desc)
+            );
+        }
+        addresses.push(address);
+    }
+    Ok(())
+}
+
+fn validate_iad(iad: &UsbDescIAD, desc: &UsbConfigDescriptor, strings: &[String]) -> Result<()> {
+    let iad_desc = &iad.iad_desc;
+    if usize::from(iad_desc.bLength) != size_of::<UsbIadDescriptor>()
+        || iad_desc.bDescriptorType != USB_DT_INTERFACE_ASSOCIATION
+    {
+        bail!(
+            "The interface association descriptor of interface {} has bLength {} and bDescriptorType {}",
+            iad_desc.bFirstInterface,
+            iad_desc.bLength,
+            iad_desc.bDescriptorType
+        );
+    }
+    if usize::from(iad_desc.bFirstInterface) + usize::from(iad_desc.bInterfaceCount)
+        > usize::from(desc.bNumInterfaces)
+    {
+        bail!(
+            "The interface association descriptor of interface {} covers {} interfaces, \
+             which does not fit in the {} interfaces of the configuration",
+            iad_desc.bFirstInterface,
+            iad_desc.bInterfaceCount,
+            desc.bNumInterfaces
+        );
+    }
+    validate_string_index(iad_desc.iFunction, strings)
+}
+
+fn validate_interface_numbering(
+    desc: &UsbConfigDescriptor,
+    ifaces: &[&UsbDescIface],
+) -> Result<()> {
+    // The interfaces shall be numbered from 0 to bNumInterfaces - 1, so exactly that many lowest
+    // bits shall be set; a number not fitting the mask is invalid and folded into the top bit.
+    let mut numbers = 0u32;
+    for iface in ifaces {
+        numbers |= 1 << usize::from(iface.interface_desc.bInterfaceNumber).min(31);
+    }
+    if numbers != (1 << desc.bNumInterfaces) - 1 {
+        bail!(
+            "The configuration {} declares {} interfaces, but the interface numbers in use \
+             are {:032b}",
+            desc.bConfigurationValue,
+            desc.bNumInterfaces,
+            numbers
+        );
+    }
+
+    // The alternate settings of each interface shall be numbered from 0 without duplicates, so
+    // exactly as many lowest bits shall be set as the interface has descriptors.
+    let mut alts = vec![(0u128, 0u32); usize::from(desc.bNumInterfaces)];
+    for iface in ifaces {
+        let iface_desc = &iface.interface_desc;
+        let alt = u32::from(iface_desc.bAlternateSetting);
+        if alt >= USB_MAX_ALT_SETTINGS {
+            bail!(
+                "The interface {} in configuration {} has the alternate setting {}, more than \
+                 the {} supported",
+                iface_desc.bInterfaceNumber,
+                desc.bConfigurationValue,
+                alt,
+                USB_MAX_ALT_SETTINGS
+            );
+        }
+        let (mask, count) = &mut alts[usize::from(iface_desc.bInterfaceNumber)];
+        *mask |= 1 << alt;
+        *count += 1;
+    }
+    for (number, (mask, count)) in alts.iter().enumerate() {
+        if mask.trailing_ones() != *count {
+            bail!(
+                "The alternate settings of interface {} in configuration {} are {:b} \
+                 for {} interface descriptors",
+                number,
+                desc.bConfigurationValue,
+                mask,
+                count
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_config(conf: &UsbDescConfig, strings: &[String]) -> Result<()> {
+    let desc = &conf.config_desc;
+    if desc.bLength != USB_DT_CONFIG_SIZE || desc.bDescriptorType != USB_DT_CONFIGURATION {
+        bail!(
+            "The configuration descriptor has bLength {} and bDescriptorType {}",
+            desc.bLength,
+            desc.bDescriptorType
+        );
+    }
+    validate_string_index(desc.iConfiguration, strings)?;
+    // Bit 7 of bmAttributes is reserved and set to 1, and bits 4 to 0 are reserved and set to 0.
+    if desc.bmAttributes & USB_CONFIGURATION_ATTR_ONE == 0
+        || desc.bmAttributes
+            & !(USB_CONFIGURATION_ATTR_ONE
+                | USB_CONFIGURATION_ATTR_SELF_POWER
+                | USB_CONFIGURATION_ATTR_REMOTE_WAKEUP)
+            != 0
+    {
+        bail!(
+            "The reserved bits of bmAttributes {:#04x} of the configuration are not set as required",
+            desc.bmAttributes
+        );
+    }
+    // The device model tracks at most USB_MAX_INTERFACES interfaces of a configuration.
+    if u32::from(desc.bNumInterfaces) > USB_MAX_INTERFACES {
+        bail!(
+            "The configuration {} declares {} interfaces, more than the {} supported",
+            desc.bConfigurationValue,
+            desc.bNumInterfaces,
+            USB_MAX_INTERFACES
+        );
+    }
+
+    let mut ifaces: Vec<&UsbDescIface> = Vec::new();
+    for iad in &conf.iad_desc {
+        validate_iad(iad, desc, strings)?;
+        ifaces.extend(iad.itfs.iter().map(|iface| iface.as_ref()));
+    }
+    ifaces.extend(conf.interfaces.iter().map(|iface| iface.as_ref()));
+
+    for iface in &ifaces {
+        validate_interface(iface, strings)?;
+    }
+    validate_interface_numbering(desc, &ifaces)
+}
+
+impl UsbDescDevice {
+    /// Validate the descriptor tree against the structural rules of the USB specification.
+    ///
+    /// Values which depend on the speed of the device, such as `wMaxPacketSize` and `bInterval`,
+    /// are not validated.
+    fn validate(&self, strings: &[String]) -> Result<()> {
+        let desc = &self.device_desc;
+        if desc.bLength != USB_DT_DEVICE_SIZE || desc.bDescriptorType != USB_DT_DEVICE {
+            bail!(
+                "The device descriptor has bLength {} and bDescriptorType {}",
+                desc.bLength,
+                desc.bDescriptorType
+            );
+        }
+        if desc.bNumConfigurations == 0 {
+            bail!("The device declares no configuration");
+        }
+        if usize::from(desc.bNumConfigurations) != self.configs.len() {
+            bail!(
+                "The device declares {} configurations but provides {}",
+                desc.bNumConfigurations,
+                self.configs.len()
+            );
+        }
+        for index in [desc.iManufacturer, desc.iProduct, desc.iSerialNumber] {
+            validate_string_index(index, strings)?;
+        }
+
+        let mut values = Vec::new();
+        for conf in &self.configs {
+            let value = conf.config_desc.bConfigurationValue;
+            if value == 0 {
+                bail!("A configuration has bConfigurationValue 0");
+            }
+            if values.contains(&value) {
+                bail!("The configuration value {} is used more than once", value);
+            }
+            values.push(value);
+            validate_config(conf, strings)
+                .with_context(|| format!("Invalid configuration {}", value))?;
+        }
+        Ok(())
+    }
 }
 
 /// USB config descriptor.
@@ -569,6 +846,9 @@ impl UsbDescriptorOps for UsbDeviceBase {
     }
 
     fn init_descriptor(&mut self, device_desc: Arc<UsbDescDevice>, str: Vec<String>) -> Result<()> {
+        device_desc
+            .validate(&str)
+            .with_context(|| format!("Invalid descriptors of the USB device {}", self.base.id))?;
         self.descriptor.device_desc = Some(device_desc);
         self.descriptor.strings = str;
         self.set_config_descriptor(0)?;

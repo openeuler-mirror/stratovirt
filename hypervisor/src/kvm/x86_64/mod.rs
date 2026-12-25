@@ -424,6 +424,15 @@ impl KvmCpu {
         let cpu_state =
             ArchCPU::from_bytes(state).with_context(|| MigrationError::FromBytesError("CPU"))?;
 
+        // msr_len comes from the migration stream; it bounds msr_list.
+        if cpu_state.msr_len > cpu_state.msr_list.len() {
+            bail!(
+                "Invalid msr length {}, expected at most {}",
+                cpu_state.msr_len,
+                cpu_state.msr_list.len()
+            );
+        }
+
         let mut cpu_state_locked = arch_cpu.lock().unwrap();
         *cpu_state_locked = cpu_state.clone();
         drop(cpu_state_locked);

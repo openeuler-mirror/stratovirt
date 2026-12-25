@@ -294,7 +294,10 @@ impl TableLoader {
                 file_entry_len
             )));
         }
-        if start as usize >= file_entry_len || (start + length) as usize > file_entry_len {
+        let range_end = start
+            .checked_add(length)
+            .with_context(|| AcpiError::AddrOverflow(start, length, file_entry_len))?;
+        if start as usize >= file_entry_len || range_end as usize > file_entry_len {
             return Err(anyhow!(AcpiError::AddrOverflow(
                 start,
                 length,

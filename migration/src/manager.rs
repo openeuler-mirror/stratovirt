@@ -68,6 +68,7 @@ pub trait MigrationHook: StateTransfer {
 
         let instance = Instance {
             name: id,
+            // Note: restore_vmstate() compares object with get_device_alias(); keep in sync.
             object: self.get_device_alias(),
             size: state_data.len() as u64,
         };

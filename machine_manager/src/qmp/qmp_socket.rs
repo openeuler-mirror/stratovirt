@@ -135,8 +135,13 @@ impl Socket {
     }
 
     /// Accept stream and bind to Socket.
-    pub fn accept(&mut self) {
-        self.bind_stream(self.listener.accept().unwrap());
+    pub fn accept(&mut self) -> Result<()> {
+        let stream = self
+            .listener
+            .accept()
+            .with_context(|| "Failed to accept QMP connection")?;
+        self.bind_stream(stream);
+        Ok(())
     }
 
     /// Bind `Socket` with a `SocketStream`.
@@ -205,7 +210,10 @@ impl Socket {
         let shared_leak_bucket = leak_bucket.clone();
         let leak_bucket_fd = leak_bucket.lock().unwrap().as_raw_fd();
 
-        self.accept();
+        if let Err(e) = self.accept() {
+            error!("Failed to accept QMP connection: {:?}", e);
+            return notifiers;
+        }
         QmpChannel::bind_writer(SocketRWHandler::new(self.get_stream_fd()));
         if let Err(e) = self.send_response(true) {
             error!("{:?}", e);
@@ -563,10 +571,32 @@ fn qmp_command_exec(
         (human_monitor_command, human_monitor_command),
         (blockdev_snapshot_internal_sync, blockdev_snapshot_internal_sync),
         (blockdev_snapshot_delete_internal_sync, blockdev_snapshot_delete_internal_sync),
-        (query_vcpu_reg, query_vcpu_reg),
         (query_mem_gpa, query_mem_gpa),
         (tpm_reconnect, tpm_reconnect)
     );
+
+    // Handle query_vcpu_reg outside the macro: pausing vCPUs must wait
+    // without holding the VM lock, and the VM is resumed afterwards.
+    if let QmpCommand::query_vcpu_reg { arguments, id } = &qmp_command {
+        let mut response = Response::create_empty_response();
+        let mut paused = false;
+        if cfg!(target_arch = "aarch64") && is_vm_running(controller) {
+            response = stop(controller);
+            if response.is_error_response() {
+                info!("Failed to stop vcpus for query-vcpu-reg");
+            } else {
+                paused = true;
+            }
+        }
+        if !response.is_error_response() {
+            response = controller.lock().unwrap().query_vcpu_reg(arguments.clone());
+        }
+        if paused && !controller.lock().unwrap().resume() {
+            warn!("Failed to resume VM after query-vcpu-reg");
+        }
+        response.change_id(id.clone());
+        return (serde_json::to_string(&response).unwrap(), shutdown_flag);
+    }
 
     // Handle the Qmp command which macro can't cover
     if id.is_none() {
@@ -666,7 +696,6 @@ fn qmp_command_exec(
             .unwrap()
             .notify_lifecycle(VmState::Running);
     }
-
     // Change response id with input qmp message
     qmp_response.change_id(id);
     (serde_json::to_string(&qmp_response).unwrap(), shutdown_flag)
@@ -757,7 +786,7 @@ mod tests {
 
         // 4.Accept and reconnect a new UnixStream
         let _new_client = UnixStream::connect("test_04.sock");
-        socket.accept();
+        socket.accept().unwrap();
         assert!(socket.is_connected());
 
         // After test. Environment Recover

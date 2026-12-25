@@ -279,6 +279,9 @@ impl Request {
     }
     /// Mark balloon page with `MADV_DONTNEED` or `MADV_WILLNEED`.
     ///
+    /// The guest PFN list is processed in fixed-size batches so that a descriptor
+    /// chain claiming a huge iov_len cannot grow an unbounded host-side list.
+    ///
     /// # Arguments
     ///
     /// * `req_type` - A label used to mark balloon pages.
@@ -289,11 +292,12 @@ impl Request {
         address_space: &Arc<AddressSpace>,
         mem: &Arc<Mutex<BlnMemInfo>>,
     ) {
-        let mut last_addr: u64 = 0;
-        let mut last_share = false;
-        let mut free_len: u64 = 0;
-        let mut start_addr: u64 = 0;
-        let mut hvaset = Vec::new();
+        const BALLOON_PFN_BATCH: usize = 4096;
+        let mut hvaset: Vec<(u64, bool)> = Vec::with_capacity(BALLOON_PFN_BATCH);
+        // The bitmap of ballooned sub-pages of the tracked host page is shared
+        // by all batches of the request, so a host page whose sub-pages fall
+        // into two batches is still recognized as fully ballooned.
+        let mut host_page_bitmap = BalloonedPageBitmap::new(host_page_size() / BALLOON_PAGE_SIZE);
 
         for iov in self.iovec.iter() {
             let mut offset = 0_u64;
@@ -309,15 +313,49 @@ impl Request {
                     }
                 };
                 hvaset.push((hva, shared));
+                if hvaset.len() >= BALLOON_PFN_BATCH {
+                    self.mark_pages_from_hvaset(req_type, &mut hvaset, &mut host_page_bitmap);
+                }
             }
         }
+        if !hvaset.is_empty() {
+            self.mark_pages_from_hvaset(req_type, &mut hvaset, &mut host_page_bitmap);
+        }
+    }
+
+    /// Apply balloon advise for a batch of collected guest pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `req_type` - A label used to mark balloon pages.
+    /// * `hvaset` - Host addresses of the pages of one batch.
+    /// * `host_page_bitmap` - Sub-pages ballooned in the host page being tracked,
+    ///   carried over from the previous batches.
+    fn mark_pages_from_hvaset(
+        &self,
+        req_type: bool,
+        hvaset: &mut Vec<(u64, bool)>,
+        host_page_bitmap: &mut BalloonedPageBitmap,
+    ) {
         hvaset.sort_by_key(|&b| Reverse(b.0));
 
         if req_type == BALLOON_DEFLATE_EVENT {
-            self.balloon_deflate_page(&mut hvaset);
+            self.balloon_deflate_page(hvaset);
             return;
         }
 
+        self.balloon_inflate_page(hvaset, host_page_bitmap);
+    }
+
+    fn balloon_inflate_page(
+        &self,
+        hvaset: &mut Vec<(u64, bool)>,
+        host_page_bitmap: &mut BalloonedPageBitmap,
+    ) {
+        let mut last_addr: u64 = 0;
+        let mut last_share = false;
+        let mut free_len: u64 = 0;
+        let mut start_addr: u64 = 0;
         let host_page_size = host_page_size();
         let mut advice = 0_i32;
         // If host_page_size equals BALLOON_PAGE_SIZE and have the same share properties,
@@ -369,7 +407,6 @@ impl Request {
                 };
             }
         } else {
-            let mut host_page_bitmap = BalloonedPageBitmap::new(host_page_size / BALLOON_PAGE_SIZE);
             while let Some((hva, share)) = hvaset.pop() {
                 if host_page_bitmap.base_address == 0 {
                     if let Some(base_addr) = round_down(hva, host_page_size) {
@@ -380,8 +417,14 @@ impl Request {
                             hva, host_page_size
                         );
                     }
-                } else if host_page_bitmap.base_address + host_page_size < hva {
-                    host_page_bitmap = BalloonedPageBitmap::new(host_page_size / BALLOON_PAGE_SIZE);
+                } else if hva < host_page_bitmap.base_address
+                    || host_page_bitmap.base_address + host_page_size < hva
+                {
+                    // Every batch is sorted on its own, so a batch may continue below
+                    // the host page tracked from the previous batch. Drop the bitmap
+                    // instead of counting the page for the wrong host page.
+                    *host_page_bitmap =
+                        BalloonedPageBitmap::new(host_page_size / BALLOON_PAGE_SIZE);
                     continue;
                 }
 
@@ -408,7 +451,8 @@ impl Request {
                             advice,
                         )
                     };
-                    host_page_bitmap = BalloonedPageBitmap::new(host_page_size / BALLOON_PAGE_SIZE);
+                    *host_page_bitmap =
+                        BalloonedPageBitmap::new(host_page_size / BALLOON_PAGE_SIZE);
                 }
             }
         }

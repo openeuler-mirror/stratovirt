@@ -53,6 +53,8 @@ pub struct LPCBridge {
     /// Reset request triggered by ACPI PM1 Control Registers.
     pub reset_req: Arc<EventFd>,
     pub shutdown_req: Arc<EventFd>,
+    /// PM timer IO region, kept to remove the previous mapping on PM base update.
+    pmtmr_region: Option<Region>,
 }
 
 impl LPCBridge {
@@ -76,6 +78,7 @@ impl LPCBridge {
             rst_ctrl: Arc::new(AtomicU8::new(0)),
             reset_req,
             shutdown_req,
+            pmtmr_region: None,
         })
     }
 
@@ -95,10 +98,27 @@ impl LPCBridge {
         self.base
             .config
             .read(PM_BASE_OFFSET as usize, pm_base_addr.as_mut_bytes());
-        self.sys_io.root().add_subregion(
-            pmtmr_region,
-            u64::from(pm_base_addr) + u64::from(PM_TIMER_OFFSET),
-        )?;
+        // Remove the privois mapping first, otherwise repeated updates leak
+        // stale regions at old address. Clear the tracked region once it is
+        // deleted so a failure between delete and add does not leave a removed
+        // region tracked ( a later update would otherwise fail deleting a
+        // region that is no longer part of sys_io).
+        if let Some(old_region) = self.pmtmr_region.take() {
+            self.sys_io.root().delete_subregion(&old_region)?;
+        }
+        let pm_base = u64::from(pm_base_addr) + u64::from(PM_TIMER_OFFSET);
+        if let Err(e) = self
+            .sys_io
+            .root()
+            .add_subregion(pmtmr_region.clone(), pm_base)
+        {
+            // add_subregion may already have inserted the region before
+            // update_topology() failed; roll it back so the tree does not keep
+            // a region that is not tracked by self.pmtmr_region.
+            let _ = self.sys_io.root().delete_subregion(&pmtmr_region);
+            return Err(e);
+        }
+        self.pmtmr_region = Some(pmtmr_region);
 
         Ok(())
     }

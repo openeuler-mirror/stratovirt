@@ -676,9 +676,11 @@ impl ScsiRequest {
             START_STOP => Ok(Vec::new()),
             ALLOW_MEDIUM_REMOVAL => Ok(Vec::new()),
             INQUIRY => scsi_command_emulate_inquiry(&self.cmd, &self.dev),
-            READ_CAPACITY_10 => scsi_command_emulate_read_capacity_10(&self.cmd, &self.dev),
+            READ_CAPACITY_10 => scsi_command_emulate_read_capacity_10(&self.cmd, &self.dev, sense),
             MODE_SENSE | MODE_SENSE_10 => scsi_command_emulate_mode_sense(&self.cmd, &self.dev),
-            SERVICE_ACTION_IN_16 => scsi_command_emulate_service_action_in_16(&self.cmd, &self.dev),
+            SERVICE_ACTION_IN_16 => {
+                scsi_command_emulate_service_action_in_16(&self.cmd, &self.dev, sense)
+            }
             READ_DISC_INFORMATION => {
                 scsi_command_emulate_read_disc_information(&self.cmd, &self.dev)
             }
@@ -724,7 +726,11 @@ impl ScsiRequest {
                 } else {
                     trace::scsi_emulate_execute_error(self.cmd.op, e);
                     status = CHECK_CONDITION;
-                    sense = Some(SCSI_SENSE_INVALID_FIELD);
+                    // Keep a more specific sense (e.g. LUN NOT READY for
+                    // zero-capacity READ CAPACITY) set by the handler.
+                    if sense.is_none() {
+                        sense = Some(SCSI_SENSE_INVALID_FIELD);
+                    }
                 }
             }
         }
@@ -1158,6 +1164,7 @@ fn scsi_command_emulate_inquiry(
 fn scsi_command_emulate_read_capacity_10(
     cmd: &ScsiCommand,
     dev: &Arc<Mutex<dyn Device>>,
+    sense: &mut Option<ScsiSense>,
 ) -> Result<Vec<u8>> {
     if cmd.buf[8] & 1 == 0 && cmd.lba != 0 {
         // PMI(Partial Medium Indicator)
@@ -1167,9 +1174,16 @@ fn scsi_command_emulate_read_capacity_10(
     SCSI_DEVICE!(dev, locked_dev, scsi_dev);
     let block_size = scsi_dev.block_size;
     let mut outbuf: Vec<u8> = vec![0; 8];
-    let mut nb_sectors = cmp::min(scsi_dev.disk_sectors as u32, u32::MAX);
-    nb_sectors /= block_size / DEFAULT_SECTOR_SIZE;
-    nb_sectors -= 1;
+    // Report LUN NOT READY for a zero-capacity medium instead of underflowing the
+    // last-LBA computation. Compare in u64 so a >2TiB disk is not truncated to 0
+    // before min(), and treat a medium smaller than one logical block as empty.
+    let sectors_per_block = block_size / DEFAULT_SECTOR_SIZE;
+    let total_sectors = cmp::min(scsi_dev.disk_sectors, u64::from(u32::MAX));
+    if sectors_per_block == 0 || total_sectors < u64::from(sectors_per_block) {
+        *sense = Some(SCSI_SENSE_LUN_NOT_READY);
+        bail!("Read capacity(10) on zero-capacity disk");
+    }
+    let nb_sectors = (total_sectors / u64::from(sectors_per_block)) as u32 - 1;
 
     // Bytes[0-3]: Returned Logical Block Address(the logical block address of the last logical
     //             block).
@@ -1440,6 +1454,7 @@ fn scsi_command_emulate_report_luns(
 fn scsi_command_emulate_service_action_in_16(
     cmd: &ScsiCommand,
     dev: &Arc<Mutex<dyn Device>>,
+    sense: &mut Option<ScsiSense>,
 ) -> Result<Vec<u8>> {
     // Read Capacity(16) Command.
     // Byte 0: Operation Code(0x9e)
@@ -1448,9 +1463,14 @@ fn scsi_command_emulate_service_action_in_16(
         SCSI_DEVICE!(dev, locked_dev, scsi_dev);
         let block_size = scsi_dev.block_size;
         let mut outbuf: Vec<u8> = vec![0; 32];
-        let mut nb_sectors = scsi_dev.disk_sectors;
-        nb_sectors /= u64::from(block_size / DEFAULT_SECTOR_SIZE);
-        nb_sectors -= 1;
+        // Report LUN NOT READY for a zero-capacity medium instead of underflowing the
+        // last-LBA computation. A medium smaller than one logical block is also empty.
+        let sectors_per_block = u64::from(block_size / DEFAULT_SECTOR_SIZE);
+        if sectors_per_block == 0 || scsi_dev.disk_sectors < sectors_per_block {
+            *sense = Some(SCSI_SENSE_LUN_NOT_READY);
+            bail!("Read capacity(16) on zero-capacity disk");
+        }
+        let nb_sectors = scsi_dev.disk_sectors / sectors_per_block - 1;
         drop(locked_dev);
 
         // Byte[0-7]: Returned Logical BLock Address(the logical block address of the last logical

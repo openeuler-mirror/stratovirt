@@ -21,7 +21,6 @@ use log::info;
 use crate::manager::{Instance, MIGRATION_MANAGER};
 use crate::protocol::{
     DeviceStateDesc, FileFormat, MigrationHeader, MigrationStatus, VersionCheck, HEADER_LENGTH,
-    MAX_DEVICE_STATE_SIZE, MAX_LARGE_DEVICE_STATE_SIZE,
 };
 use crate::{MigrationError, MigrationManager};
 use machine_manager::machine::pause_vm_with_retry;
@@ -143,10 +142,9 @@ impl MigrationManager {
 
         let deserializer = serde_json::Deserializer::from_slice(&desc_buffer);
         for desc in deserializer.into_iter::<DeviceStateDesc>() {
-            let device_desc: DeviceStateDesc = match desc {
-                Ok(desc) => desc,
-                Err(_) => break,
-            };
+            // Fail on malformed descriptors instead of dropping the rest.
+            let device_desc: DeviceStateDesc =
+                desc.with_context(|| "Failed to parse device state descriptor db")?;
             if device_desc.size > (1 << 20) {
                 bail!("The size field of DeviceStateDesc is too large");
             }
@@ -156,16 +154,8 @@ impl MigrationManager {
         Ok(snapshot_desc_db)
     }
 
-    /// Get vm state and check its version can be match.
-    ///
-    /// # Arguments
-    ///
-    /// * fd - The `Read` trait object.
-    /// * snap_desc_db - snap_desc_db - snapshot state descriptor.
-    pub fn check_vm_state(
-        fd: &mut dyn Read,
-        desc_db: &HashMap<u64, DeviceStateDesc>,
-    ) -> Result<(Vec<u8>, u64, u32)> {
+    /// Read one `Instance` from a migration stream or device state file.
+    pub fn read_instance(fd: &mut dyn Read) -> Result<Instance> {
         let mut instance = Instance::default();
         fd.read_exact(
             // SAFETY: The pointer of instance can guaranteed not null.
@@ -178,6 +168,25 @@ impl MigrationManager {
         )
         .with_context(|| "Failed to read instance of object")?;
 
+        Ok(instance)
+    }
+
+    /// Get vm state and check its version can be match.
+    ///
+    /// # Arguments
+    ///
+    /// * fd - The `Read` trait object.
+    /// * snap_desc_db - snap_desc_db - snapshot state descriptor.
+    /// * instance - The instance header just read from the stream.
+    /// * max_state_size - Maximum state size accepted by the target device.
+    ///
+    /// Returns the state and its old version.
+    pub fn check_vm_state(
+        fd: &mut dyn Read,
+        desc_db: &HashMap<u64, DeviceStateDesc>,
+        instance: &Instance,
+        max_state_size: usize,
+    ) -> Result<(Vec<u8>, u32)> {
         let locked_desc_db = MIGRATION_MANAGER.desc_db.read().unwrap();
         let snap_desc = desc_db
             .get(&instance.object)
@@ -186,31 +195,38 @@ impl MigrationManager {
             .get(&snap_desc.name)
             .with_context(|| format!("Failed to get snap_desc name '{}'", snap_desc.name))?;
 
+        // The descriptor must match the alias the instance claims, otherwise a
+        // peer could borrow another device's version rules.
+        if snap_desc.alias != current_desc.alias {
+            bail!(
+                "Descriptor alias mismatch for '{}': {} != {}",
+                snap_desc.name,
+                snap_desc.alias,
+                current_desc.alias
+            );
+        }
+
         info!("Check device '{}' {:?}", snap_desc.name, instance);
 
         let size = if snap_desc.size == 0 {
-            let max_state_size = if snap_desc.name == "GpuState" {
-                MAX_LARGE_DEVICE_STATE_SIZE
-            } else {
-                MAX_DEVICE_STATE_SIZE
-            };
             if instance.size > max_state_size as u64 {
                 bail!(
-                    "Invalid instance size {} for {:?}",
+                    "Invalid instance size {} for {:?}, max {}",
                     instance.size,
-                    snap_desc.name
+                    snap_desc.name,
+                    max_state_size
                 );
             }
-            instance.size as u32
+            instance.size as usize
         } else {
             info!(
                 "Check {:?} not using serde, size {}",
                 snap_desc.name, snap_desc.size
             );
             // SAFETY: size has been checked in restore_desc_db().
-            snap_desc.size
+            snap_desc.size as usize
         };
-        let mut state_data = vec![0; size as usize];
+        let mut state_data = vec![0; size];
         fd.read_exact(&mut state_data)?;
 
         let mut old_version: u32 = 0;
@@ -232,7 +248,7 @@ impl MigrationManager {
             }
         }
 
-        Ok((state_data, instance.name, old_version))
+        Ok((state_data, old_version))
     }
 
     /// Get `Device`'s alias from device type string.

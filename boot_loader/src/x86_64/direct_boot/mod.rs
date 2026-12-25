@@ -87,18 +87,17 @@ fn load_bzimage(kernel_image: &mut File) -> Result<RealModeKernelHeader> {
 ///
 /// # Errors
 ///
+/// * Image offset is past the end of the file.
 /// * Write image to guest memory failed.
 fn load_image(image: &mut File, start_addr: u64, sys_mem: &Arc<AddressSpace>) -> Result<()> {
     let curr_loc = image.stream_position()?;
     let len = image.seek(SeekFrom::End(0))?;
     image.seek(SeekFrom::Start(curr_loc))?;
+    let remaining = len
+        .checked_sub(curr_loc)
+        .with_context(|| format!("Image offset {curr_loc} exceeds file length {len}"))?;
 
-    sys_mem.write(
-        image,
-        GuestAddress(start_addr),
-        len - curr_loc,
-        AddressAttr::Ram,
-    )?;
+    sys_mem.write(image, GuestAddress(start_addr), remaining, AddressAttr::Ram)?;
 
     Ok(())
 }
@@ -154,8 +153,13 @@ fn load_initrd(
 
     let mut initrd_image = File::open(config.initrd.as_ref().unwrap())
         .with_context(|| BootLoaderError::BootLoaderOpenInitrd)?;
-    let initrd_size = initrd_image.metadata().unwrap().len();
-    let initrd_addr = (initrd_addr_max - initrd_size) & !0xfff_u64;
+    let initrd_size = initrd_image
+        .metadata()
+        .context("Failed to read initrd metadata")?
+        .len();
+    let initrd_addr = initrd_addr_max.checked_sub(initrd_size).with_context(|| {
+        format!("Initrd size {initrd_size} exceeds the loading limit {initrd_addr_max}")
+    })? & !0xfff_u64;
 
     if write_guest_mem {
         load_image(&mut initrd_image, initrd_addr, sys_mem)

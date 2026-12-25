@@ -1384,7 +1384,9 @@ impl StateTransfer for VirtioPciDevice {
             .store(virito_pci_state.dev_id, Ordering::Release);
 
         // Set virtio pci config state.
-        self.base.set_pci_state(&virito_pci_state.pci_state);
+        self.base
+            .set_pci_state(&virito_pci_state.pci_state)
+            .with_context(|| "Failed to restore virtio pci config state")?;
 
         Ok(())
     }
