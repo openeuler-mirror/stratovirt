@@ -867,6 +867,8 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
     fn zero_in_l2_slice(&mut self, guest_offset: u64, nb_cluster: u64, unmap: bool) -> Result<u64> {
         // Zero flag is only support by version 3.
         // If this flag is not supported, then  transfer write_zero to discard.
+        // Qcow2 v2 has no zero flag; without a backing file, discarding the
+        // cluster is the only way to make it read as zero, regardless of unmap.
         if self.header.version < 3 {
             return self.discard_in_l2_slice(guest_offset, nb_cluster, &Qcow2DiscardType::Request);
         }
