@@ -318,11 +318,11 @@ impl MemRegionState {
     }
 
     fn plug_range(&mut self, mem_space: Arc<AddressSpace>, gpa: u64, nb_blocks: usize) -> u16 {
-        let first_block = ((gpa - self.base_gpa) / self.block_size) as usize;
         if self.valid_range(gpa, nb_blocks as u64) != VIRTIO_MEM_RESP_ACK {
             error!("plug request region illegal");
             return VIRTIO_MEM_RESP_ERROR;
         }
+        let first_block = ((gpa - self.base_gpa) / self.block_size) as usize;
         if self.check_range_unplugged(gpa, nb_blocks as u64) != VIRTIO_MEM_RESP_ACK {
             error!("plug request region conflict");
             return VIRTIO_MEM_RESP_ERROR;
@@ -350,11 +350,11 @@ impl MemRegionState {
     }
 
     fn unplug_range(&mut self, mem_space: Arc<AddressSpace>, gpa: u64, nb_blocks: usize) -> u16 {
-        let first_block = ((gpa - self.base_gpa) / self.block_size) as usize;
         if self.valid_range(gpa, nb_blocks as u64) != VIRTIO_MEM_RESP_ACK {
             error!("unplug request region illegal");
             return VIRTIO_MEM_RESP_ERROR;
         }
+        let first_block = ((gpa - self.base_gpa) / self.block_size) as usize;
         if self.check_range_plugged(gpa, nb_blocks as u64) != VIRTIO_MEM_RESP_ACK {
             warn!("unplug request region conflict");
             return VIRTIO_MEM_RESP_ERROR;
@@ -381,12 +381,12 @@ impl MemRegionState {
     }
 
     fn range_state(&self, gpa: u64, nb_blocks: u64) -> (u16, u16) {
-        let first_block = ((gpa - self.base_gpa) / self.block_size) as usize;
-        let last_block = first_block + nb_blocks as usize;
         if self.valid_range(gpa, nb_blocks) != VIRTIO_MEM_RESP_ACK {
             error!("plug request region illegal");
             return (VIRTIO_MEM_RESP_ERROR, 0);
         }
+        let first_block = ((gpa - self.base_gpa) / self.block_size) as usize;
+        let last_block = first_block + nb_blocks as usize;
 
         let bit = match self.plugged_regions.contain(first_block) {
             Ok(bit) => bit,
