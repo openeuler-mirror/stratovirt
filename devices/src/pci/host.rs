@@ -562,7 +562,9 @@ pub mod tests {
     use crate::pci::config::SECONDARY_BUS_NUM;
     use crate::pci::root_port::{RootPort, RootPortConfig};
     use crate::pci::tests::TestPciDevice;
-    use crate::pci::{clean_pcidevops_type, register_pcidevops_type, PciDevOps};
+    use crate::pci::{
+        clean_pcidevops_type, lock_pcidevops_registry_for_test, register_pcidevops_type, PciDevOps,
+    };
     use address_space::Region;
 
     pub fn create_pci_host() -> Arc<Mutex<PciHost>> {
@@ -598,6 +600,7 @@ pub mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn test_pio_ops() {
+        let _registry = lock_pcidevops_registry_for_test();
         register_pcidevops_type::<RootPort>().unwrap();
 
         let pci_host = create_pci_host();
@@ -683,6 +686,7 @@ pub mod tests {
 
     #[test]
     fn test_mmio_ops() {
+        let _registry = lock_pcidevops_registry_for_test();
         register_pcidevops_type::<TestPciDevice>().unwrap();
         register_pcidevops_type::<RootPort>().unwrap();
 

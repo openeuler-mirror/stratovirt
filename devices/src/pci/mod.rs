@@ -358,6 +358,23 @@ pub fn clean_pcidevops_type() {
     *PCIDEVOPS_HASHMAP.write().unwrap() = None;
 }
 
+#[cfg(test)]
+pub fn lock_pcidevops_registry_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_PCIDEVOPS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // A poisoned lock only means an earlier test panicked while holding it;
+    // the registry is reset below, so carrying on is safe and avoids turning
+    // one failure into a chain of unrelated ones.
+    let guard = TEST_PCIDEVOPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Start from a known state: a test that panicked before its cleanup would
+    // otherwise leave entries behind and make the next test fail on
+    // "already registered".
+    clean_pcidevops_type();
+    guard
+}
+
 pub fn to_pcidevops(dev: &mut dyn Device) -> Option<&mut dyn PciDevOps> {
     if PCIDEVOPS_HASHMAP.read().unwrap().is_none() {
         // PCIDEVOPS_HASHMAP was not initialized

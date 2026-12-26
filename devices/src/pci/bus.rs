@@ -286,7 +286,9 @@ mod tests {
     use crate::pci::host::tests::create_pci_host;
     use crate::pci::root_port::{RootPort, RootPortConfig};
     use crate::pci::tests::TestPciDevice;
-    use crate::pci::{clean_pcidevops_type, register_pcidevops_type};
+    use crate::pci::{
+        clean_pcidevops_type, lock_pcidevops_registry_for_test, register_pcidevops_type,
+    };
 
     #[test]
     fn test_find_attached_bus() {
@@ -329,6 +331,7 @@ mod tests {
 
     #[test]
     fn test_detach_device() {
+        let _registry = lock_pcidevops_registry_for_test();
         register_pcidevops_type::<TestPciDevice>().unwrap();
 
         let pci_host = create_pci_host();
