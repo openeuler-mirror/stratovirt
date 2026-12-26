@@ -1385,7 +1385,9 @@ impl XhciController {
             let weak_controller = self.usb_ports[0].lock().unwrap().controller.clone();
 
             let xhci_mfwrap_timer = Box::new(move || {
-                let controller = weak_controller.upgrade().unwrap();
+                let Some(controller) = weak_controller.upgrade() else {
+                    return;
+                };
                 let mut locked_controller = controller.lock().unwrap();
 
                 let evt = XhciEvent::new(TRBType::ErMfindexWrap, TRBCCode::Success);
@@ -2641,7 +2643,9 @@ impl XhciController {
             let slotid = xfer.slotid;
             let epid = xfer.epid;
             let xhci_ep_kick_timer = Box::new(move || {
-                let controller = weak_controller.upgrade().unwrap();
+                let Some(controller) = weak_controller.upgrade() else {
+                    return;
+                };
                 let mut locked_controller = controller.lock().unwrap();
                 let epctx = match locked_controller.get_endpoint_ctx(slotid, epid) {
                     Ok(epctx) => epctx,

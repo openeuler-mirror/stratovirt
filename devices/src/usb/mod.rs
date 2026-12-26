@@ -580,17 +580,16 @@ pub trait UsbDevice: Send + Sync {
 /// Notify controller to process data request.
 pub fn notify_controller(dev: &Arc<Mutex<dyn UsbDevice>>, ep_id: u8) -> Result<()> {
     let locked_dev = dev.lock().unwrap();
-    let controller = if let Some(weak_controller) = &locked_dev.get_controller() {
-        weak_controller.upgrade().unwrap()
-    } else {
-        bail!("USB controller not found");
-    };
+    let controller = locked_dev
+        .get_controller()
+        .and_then(|weak_controller| weak_controller.upgrade())
+        .context("USB controller not found")?;
     let usb_dev = locked_dev.usb_device_base();
-    let usb_port = if let Some(port) = &usb_dev.port {
-        port.upgrade().unwrap()
-    } else {
-        bail!("No usb port found");
-    };
+    let usb_port = usb_dev
+        .port
+        .as_ref()
+        .and_then(|port| port.upgrade())
+        .context("No usb port found")?;
     let slot_id = usb_dev.addr;
     let wakeup = usb_dev.remote_wakeup & USB_DEVICE_REMOTE_WAKEUP == USB_DEVICE_REMOTE_WAKEUP;
     // Drop the small lock.
