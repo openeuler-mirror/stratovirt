@@ -250,12 +250,11 @@ impl SyncAioInfo {
         Ok(())
     }
 
-    /// fsync barrier before persisting a metadata pointer: flushes the content
-    /// it references (L2 / refcount block / refcount table) to durable storage
-    /// first. Uses fsync, not fdatasync, since a content write may be a
-    /// fallocate (extent-map change) that fdatasync does not flush. Mandatory
-    /// under buffered IO (avoids a stale pointer on power loss); redundant but
-    /// harmless under O_DIRECT.
+    /// Fsync barrier for qcow2 metadata: flushes written metadata content and
+    /// fallocate extent-map changes to durable storage. Used before persisting
+    /// a metadata pointer and after in-place metadata updates. Uses fsync, not
+    /// fdatasync, since fdatasync does not flush fallocate extent-map changes.
+    /// Also required under O_DIRECT to flush device write caches.
     pub(crate) fn metadata_barrier(&self) -> Result<()> {
         self.file.sync_all()?;
         Ok(())
