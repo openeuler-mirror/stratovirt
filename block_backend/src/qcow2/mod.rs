@@ -1060,6 +1060,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_buffer(0, &new_header.to_vec())?;
+        self.sync_aio.borrow().metadata_barrier()?;
 
         let old_l1_table_offset = self.header.l1_table_offset;
         let old_l1_size = self.header.l1_size;
@@ -1289,6 +1290,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             .write_buffer(0, &new_header.to_vec())?;
         self.header.snapshots_offset = new_header.snapshots_offset;
         self.header.nb_snapshots = new_header.nb_snapshots;
+        self.sync_aio.borrow().metadata_barrier()?;
 
         Ok(())
     }
@@ -1344,6 +1346,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_buffer(0, &new_header.to_vec())?;
+        self.sync_aio.borrow().metadata_barrier()?;
 
         self.snapshot.snapshot_table_offset = new_snapshot_offset;
         self.header.snapshots_offset = new_header.snapshots_offset;
