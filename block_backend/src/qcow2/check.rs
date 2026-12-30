@@ -258,6 +258,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                     e
                 );
             }
+            self.sync_aio.borrow().metadata_barrier()?;
 
             self.header.nb_snapshots = new_nb_snapshots;
             res.corruptions_fixed += nb_clusters_reduced;
@@ -1038,6 +1039,14 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_ctrl_cluster(reftable_offset, &new_reftable)?;
+        // alloc_clusters() zeroes the new refcount block and refcount table
+        // clusters (ZERO_RANGE/fallocate or explicit zero writes), and the
+        // rebuilt refcount block/table contents were written above. With
+        // buffered IO the OS may write back the header pointer below before
+        // these writes, so fsync first: once header.refcount_table_offset
+        // points to the new table, the table and its refcount blocks must
+        // already be valid on disk.
+        self.sync_aio.borrow().metadata_barrier()?;
 
         // Update header message to disk
         // Inclust reftable offset and reftable cluster
@@ -1046,6 +1055,8 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         new_header.refcount_table_clusters = reftable_clusters as u32;
         let header_buf = new_header.to_vec();
         self.sync_aio.borrow_mut().write_buffer(0, &header_buf)?;
+        // Flush the header update before returning the repaired image.
+        self.sync_aio.borrow().metadata_barrier()?;
         self.header.refcount_table_offset = new_header.refcount_table_offset;
         self.header.refcount_table_clusters = new_header.refcount_table_clusters;
 

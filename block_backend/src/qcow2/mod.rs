@@ -250,12 +250,11 @@ impl SyncAioInfo {
         Ok(())
     }
 
-    /// fsync barrier before persisting a metadata pointer: flushes the content
-    /// it references (L2 / refcount block / refcount table) to durable storage
-    /// first. Uses fsync, not fdatasync, since a content write may be a
-    /// fallocate (extent-map change) that fdatasync does not flush. Mandatory
-    /// under buffered IO (avoids a stale pointer on power loss); redundant but
-    /// harmless under O_DIRECT.
+    /// Fsync barrier for qcow2 metadata: flushes written metadata content and
+    /// fallocate extent-map changes to durable storage. Used before persisting
+    /// a metadata pointer and after in-place metadata updates. Uses fsync, not
+    /// fdatasync, since fdatasync does not flush fallocate extent-map changes.
+    /// Also required under O_DIRECT to flush device write caches.
     pub(crate) fn metadata_barrier(&self) -> Result<()> {
         self.file.sync_all()?;
         Ok(())
@@ -756,6 +755,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_buffer(offset_of!(QcowHeader, l1_size) as u64, &buf)?;
+        self.sync_aio.borrow().metadata_barrier()?;
         self.header.l1_size = new_l1_size as u32;
         self.header.l1_table_offset = new_l1_table_offset;
         self.table.l1_size = new_l1_size as u32;
@@ -1126,6 +1126,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_buffer(0, &new_header.to_vec())?;
+        self.sync_aio.borrow().metadata_barrier()?;
 
         let old_l1_table_offset = self.header.l1_table_offset;
         let old_l1_size = self.header.l1_size;
@@ -1355,6 +1356,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
             .write_buffer(0, &new_header.to_vec())?;
         self.header.snapshots_offset = new_header.snapshots_offset;
         self.header.nb_snapshots = new_header.nb_snapshots;
+        self.sync_aio.borrow().metadata_barrier()?;
 
         Ok(())
     }
@@ -1410,6 +1412,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_buffer(0, &new_header.to_vec())?;
+        self.sync_aio.borrow().metadata_barrier()?;
 
         self.snapshot.snapshot_table_offset = new_snapshot_offset;
         self.header.snapshots_offset = new_header.snapshots_offset;
@@ -2232,7 +2235,9 @@ impl<T: Clone + Send + Sync> BlockDriverOps<T> for Qcow2Driver<T> {
             .write_buffer(offset_of!(QcowHeader, size) as u64, &buf)?;
         self.header.size = new_size;
 
-        self.flush()
+        self.flush()?;
+        self.sync_aio.borrow().metadata_barrier()?;
+        Ok(())
     }
 
     fn get_inflight(&self) -> Arc<AtomicU64> {
