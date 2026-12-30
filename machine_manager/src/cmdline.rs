@@ -266,6 +266,7 @@ pub fn create_args_parser<'a>() -> ArgParser<'a> {
                    \n\t\tadd pcie root port: -device pcie-root-port,id=<pcie.1>,port=<0x1>,bus=<pcie.0>,addr=<0x1>[,multifunction=on|off]; \
                    \n\t\tadd vfio pci: -device vfio-pci,id=<vfio_id>,host=<0000:1a:00.3>,bus=<pcie.0>,addr=<0x03>[,multifunction=on|off]; \
                    \n\t\tadd usb controller: -device nec-usb-xhci,id=<xhci>,bus=<pcie.0>,addr=<0xa>; \
+                   \n\t\tadd usb mmio controller (aarch64): -device xhci-mmio,id=<xhci>[,p2=<N>,p3=<N>,iothread=<id>]; \
                    \n\t\tadd usb keyboard: -device usb-kbd,id=<kbd>; \
                    \n\t\tadd usb tablet: -device usb-tablet,id=<tablet>; \
                    \n\t\tadd usb consumer: -device usb-consumer,id=<consumer>; \

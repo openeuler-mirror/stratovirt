@@ -55,7 +55,7 @@ use crate::usb::{
     },
     descriptor::USB_MAX_INTERFACES,
     quirks::{get_device_quirks, UsbQuirk},
-    xhci::xhci_controller::XhciDevice,
+    xhci::xhci_controller::XhciController,
     UsbDevice, UsbDeviceBase, UsbDeviceRequest, UsbEndpoint, UsbPacket, UsbPacketStatus,
 };
 use host_usblib::*;
@@ -1545,9 +1545,9 @@ impl UsbDevice for UsbHost {
         self.do_reset(true);
     }
 
-    fn set_controller(&mut self, _cntlr: std::sync::Weak<Mutex<XhciDevice>>) {}
+    fn set_controller(&mut self, _cntlr: std::sync::Weak<Mutex<XhciController>>) {}
 
-    fn get_controller(&self) -> Option<Weak<Mutex<XhciDevice>>> {
+    fn get_controller(&self) -> Option<Weak<Mutex<XhciController>>> {
         None
     }
 

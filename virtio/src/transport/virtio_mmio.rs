@@ -141,9 +141,6 @@ impl VirtioMmioDevice {
         region_base: u64,
         region_size: u64,
     ) -> Result<Self> {
-        if region_base >= sysbus.lock().unwrap().mmio_region.1 {
-            bail!("Mmio region space exhausted.");
-        }
         let queue_num = device.lock().unwrap().queue_num();
         let mut mmio_device = VirtioMmioDevice {
             base: SysBusDevBase {

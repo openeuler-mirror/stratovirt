@@ -115,6 +115,30 @@ fn generate_virtio_devices_node(fdt: &mut FdtBuilder, res: &SysRes) -> Result<()
     fdt.end_node(virtio_node_dep)
 }
 
+/// Describe the standard platform XHCI register window and level interrupt.
+///
+/// # Arguments
+///
+/// * `res` - Device resource info of XHCI device.
+/// * `fdt` - Flatted device-tree blob where XHCI node will be filled into.
+#[cfg(feature = "usb_base")]
+fn generate_xhci_node(fdt: &mut FdtBuilder, res: &SysRes) -> Result<()> {
+    let node = fdt.begin_node(&format!("xhci@{:x}", res.region_base))?;
+    fdt.set_property_string("compatible", "generic-xhci")?;
+    fdt.set_property_array_u64("reg", &[res.region_base, res.region_size])?;
+    fdt.set_property_u32("interrupt-parent", device_tree::GIC_PHANDLE)?;
+    fdt.set_property_array_u32(
+        "interrupts",
+        &[
+            device_tree::GIC_FDT_IRQ_TYPE_SPI,
+            res.irq as u32,
+            device_tree::IRQ_TYPE_LEVEL_HIGH,
+        ],
+    )?;
+    fdt.set_property("dma-coherent", &[])?;
+    fdt.end_node(node)
+}
+
 /// Function that helps to generate fw-cfg node in device-tree.
 ///
 /// # Arguments
@@ -325,6 +349,8 @@ impl CompileFDTHelper for MachineBase {
                 SysBusDevType::Rtc => {
                     generate_rtc_device_node(fdt, &sysbusdev.sysbusdev_base().res)?
                 }
+                #[cfg(feature = "usb_base")]
+                SysBusDevType::Xhci => generate_xhci_node(fdt, &sysbusdev.sysbusdev_base().res)?,
                 SysBusDevType::VirtioMmio => {
                     generate_virtio_devices_node(fdt, &sysbusdev.sysbusdev_base().res)?
                 }

@@ -22,9 +22,7 @@ use crate::usb::config::{
     PLS_U0, PORTSC_PED, PORTSC_PR, PORTSC_PRC, PORTSC_WRC, USB_SPEED_FULL, USB_SPEED_HIGH,
     USB_SPEED_LOW, USB_SPEED_SUPER,
 };
-use crate::usb::xhci::xhci_pci::XhciPciDevice;
-use crate::usb::{UsbResp, XhciDevice, USB_DEL_RESP};
-use crate::Device;
+use crate::usb::{UsbResp, XhciController, USB_DEL_RESP};
 
 #[cfg(feature = "usb_host")]
 use crate::usb::{
@@ -41,23 +39,24 @@ use machine_manager::{
     },
 };
 
-static ASYNC_CMD_SENDER: OnceLock<Sender<XhciAsyncCmd>> = OnceLock::new();
+static ASYNC_CMD_SENDER: OnceLock<std::result::Result<Sender<XhciAsyncCmd>, String>> =
+    OnceLock::new();
 
 pub enum XhciAsyncCmd {
     PortReset {
-        xhci: Arc<Mutex<XhciDevice>>,
+        controller: Arc<Mutex<XhciController>>,
         port_id: u8,
         warm: bool,
     },
     DeviceDetach {
         id: String,
-        parent_dev: Arc<Mutex<dyn Device + 'static>>,
+        parent_dev: Arc<Mutex<XhciController>>,
         vm_config: Arc<Mutex<VmConfig>>,
     },
     #[cfg(feature = "usb_host")]
     UsbHostAdd {
         config: UsbHostConfig,
-        parent_dev: Arc<Mutex<dyn Device + 'static>>,
+        parent_dev: Arc<Mutex<XhciController>>,
         vm_config: Arc<Mutex<VmConfig>>,
     },
 }
@@ -65,7 +64,9 @@ pub enum XhciAsyncCmd {
 pub fn send_async_xhci_cmd(cmd: XhciAsyncCmd) -> Result<()> {
     let sender = ASYNC_CMD_SENDER
         .get()
-        .ok_or_else(|| anyhow!("xhci async sender is not initialized"))?;
+        .ok_or_else(|| anyhow!("xhci async sender is not initialized"))?
+        .as_ref()
+        .map_err(|e| anyhow!("{}", e))?;
 
     sender
         .send(cmd)
@@ -77,15 +78,17 @@ pub struct AsyncCmdHandler {
 }
 
 impl AsyncCmdHandler {
-    pub fn init() -> Result<JoinHandle<()>> {
-        let (cmd_tx, cmd_rx) = channel::<XhciAsyncCmd>();
-
-        if ASYNC_CMD_SENDER.set(cmd_tx).is_err() {
-            bail!("xhci async sender has already been initialized");
-        }
-
-        let handler = AsyncCmdHandler { reader: cmd_rx };
-        Self::run_thread(handler)
+    pub fn init() -> Result<()> {
+        ASYNC_CMD_SENDER
+            .get_or_init(|| {
+                let (sender, reader) = channel();
+                Self::run_thread(Self { reader })
+                    .map(|_| sender)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| anyhow!("{}", e))
     }
 
     fn run_thread(handler: Self) -> Result<JoinHandle<()>> {
@@ -95,11 +98,11 @@ impl AsyncCmdHandler {
                 for cmd in &handler.reader {
                     if let Err(e) = match cmd {
                         XhciAsyncCmd::PortReset {
-                            xhci,
+                            controller,
                             port_id,
                             warm,
                         } => handler
-                            .handle_port_reset(xhci, port_id, warm)
+                            .handle_port_reset(controller, port_id, warm)
                             .with_context(|| "failed to hand port reset"),
 
                         XhciAsyncCmd::DeviceDetach {
@@ -128,15 +131,15 @@ impl AsyncCmdHandler {
 
     fn handle_port_reset(
         &self,
-        xhci: Arc<Mutex<XhciDevice>>,
+        controller: Arc<Mutex<XhciController>>,
         port_id: u8,
         warm: bool,
     ) -> Result<()> {
-        if port_id == 0 || port_id as usize > xhci.lock().unwrap().usb_ports.len() {
+        if port_id == 0 || port_id as usize > controller.lock().unwrap().usb_ports.len() {
             bail!("failed to reset port due to invalid port id");
         }
 
-        let port = xhci.lock().unwrap().usb_ports[port_id as usize - 1].clone();
+        let port = controller.lock().unwrap().usb_ports[port_id as usize - 1].clone();
         trace::usb_xhci_port_reset(&port_id, &warm);
 
         let usb_dev = port.lock().unwrap().dev.clone();
@@ -166,7 +169,8 @@ impl AsyncCmdHandler {
             locked_port.portsc &= !PORTSC_PR;
         }
 
-        xhci.lock()
+        controller
+            .lock()
             .unwrap()
             .port_notify(&port, PORTSC_PRC)
             .with_context(|| "failed to notify port reset change, {:?}")
@@ -175,18 +179,10 @@ impl AsyncCmdHandler {
     fn handle_device_detach(
         &self,
         id: String,
-        parent_dev: Arc<Mutex<dyn Device + 'static>>,
+        parent_dev: Arc<Mutex<XhciController>>,
         vm_config: Arc<Mutex<VmConfig>>,
     ) -> Result<()> {
-        let detach_result = {
-            let locked_parent_dev = parent_dev.lock().unwrap();
-            let xhci_pci = locked_parent_dev
-                .as_any()
-                .downcast_ref::<XhciPciDevice>()
-                .with_context(|| "PciDevOps can not downcast to XhciPciDevice")?;
-
-            xhci_pci.detach_device(&id)
-        };
+        let detach_result = XhciController::detach_device(&parent_dev, &id);
 
         vm_config.lock().unwrap().del_device_by_id(&id);
         let state_msg = match detach_result {
@@ -218,7 +214,7 @@ impl AsyncCmdHandler {
     fn handle_usbhost_device_attach(
         &self,
         config: UsbHostConfig,
-        parent_dev: Arc<Mutex<dyn Device + 'static>>,
+        parent_dev: Arc<Mutex<XhciController>>,
         vm_config: Arc<Mutex<VmConfig>>,
     ) -> Result<()> {
         let dev_id = config.id.clone();
@@ -254,19 +250,15 @@ impl AsyncCmdHandler {
 }
 
 #[cfg(feature = "usb_host")]
-fn initialize_usb_host(config: UsbHostConfig, parent_dev: Arc<Mutex<dyn Device>>) -> Result<()> {
+fn initialize_usb_host(
+    config: UsbHostConfig,
+    parent_dev: Arc<Mutex<XhciController>>,
+) -> Result<()> {
     let usbhost = UsbHost::new(config).with_context(|| "failed to create usb host device")?;
     let usbhost = usbhost
         .realize()
         .with_context(|| "failed to realize usb host device")?;
 
-    let parent = parent_dev.lock().unwrap();
-    let xhci_pci = parent
-        .as_any()
-        .downcast_ref::<XhciPciDevice>()
-        .ok_or_else(|| anyhow!("failed to downcast PciDevOps to XhciPciDevice"))?;
-
-    xhci_pci
-        .attach_device(&usbhost)
+    XhciController::attach_device(&parent_dev, &usbhost)
         .with_context(|| "failed to attach usb host device to xhci controller")
 }

@@ -619,8 +619,13 @@ impl LightMachine {
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<Arc<Mutex<VirtioMmioDevice>>> {
         let sys_mem = self.get_sys_mem().clone();
-        let region_base = self.base.sysbus.lock().unwrap().min_free_base;
         let region_size = MEM_LAYOUT[LayoutEntryType::Mmio as usize].1;
+        let region_base = self
+            .base
+            .sysbus
+            .lock()
+            .unwrap()
+            .allocate_region_base(region_size)?;
         let dev = VirtioMmioDevice::new(
             &sys_mem,
             name,
@@ -641,7 +646,6 @@ impl LightMachine {
                 value: format!("{}@0x{:08x}:{}", res.region_size, res.region_base, res.irq),
             });
         }
-        self.base.sysbus.lock().unwrap().min_free_base += region_size;
         Ok(mmio_device)
     }
 }

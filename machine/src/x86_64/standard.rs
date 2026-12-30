@@ -520,7 +520,11 @@ impl MachineOps for StdMachine {
         MUT_PCI_BUS!(child_bus, locked_bus, pci_bus);
         let irq_manager = locked_hypervisor.create_irq_manager()?;
         pci_bus.msi_irq_manager = irq_manager.msi_irq_manager;
-        self.base.sysbus.lock().unwrap().irq_manager = irq_manager.line_irq_manager;
+        self.base
+            .sysbus
+            .lock()
+            .unwrap()
+            .set_irq_manager(irq_manager.line_irq_manager);
 
         Ok(())
     }

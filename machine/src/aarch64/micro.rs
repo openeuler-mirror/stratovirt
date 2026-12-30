@@ -127,7 +127,11 @@ impl MachineOps for LightMachine {
         self.base.irq_chip.as_ref().unwrap().realize()?;
 
         let irq_manager = locked_hypervisor.create_irq_manager()?;
-        self.base.sysbus.lock().unwrap().irq_manager = irq_manager.line_irq_manager;
+        self.base
+            .sysbus
+            .lock()
+            .unwrap()
+            .set_irq_manager(irq_manager.line_irq_manager);
         Ok(())
     }
 
