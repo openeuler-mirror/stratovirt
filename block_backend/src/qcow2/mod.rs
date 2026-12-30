@@ -631,7 +631,20 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         let whole_cluster = self.offset_into_cluster(guest_offset) == 0 && nbytes == cluster_size;
         l2_entry &= !QCOW2_OFLAG_ZERO;
         let mut cluster_addr = l2_entry & L2_TABLE_OFFSET_MASK;
-        // No zeroing is needed when allocating a new data cluster:
+        if cluster_addr != 0 && !is_aligned(cluster_size, cluster_addr) {
+            bail!(
+                "Host offset {} is unaligned to cluster size {}",
+                cluster_addr,
+                cluster_size
+            );
+        }
+        // A full-cluster write overwrites every byte of the newly allocated host
+        // cluster, so zeroing it on allocation is unnecessary. A partial write
+        // must zero the new cluster so its unwritten tail keeps reading as zero:
+        // the cluster was unallocated or ZeroPlain before, and a recycled host
+        // cluster may still contain stale data.
+        //
+        // Zeroing does not help crash consistency for the data being written:
         // 1. If the process exits abnormally (process killed, host power loss,
         //    etc.) before the L2 entry is updated, the on-disk L2 entry still
         //    points to the old cluster, so the new data cluster is never read;
@@ -645,10 +658,9 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         //    IO has already returned, a host power loss may still prevent the data
         //    from being flushed to the physical disk. This has no solution unless
         //    every IO is synchronized (equivalent to direct IO).
-        // Therefore, zeroing data clusters here is unnecessary.
         let mut zero_existing_cluster = false;
         if cluster_addr == 0 {
-            let new_addr = self.alloc_cluster(1, false)?;
+            let new_addr = self.alloc_cluster(1, !whole_cluster)?;
             l2_entry = new_addr | QCOW2_OFFSET_COPIED;
             cluster_addr = new_addr & L2_TABLE_OFFSET_MASK;
         } else if l2_entry & QCOW2_OFFSET_COPIED == 0 {
@@ -3221,6 +3233,32 @@ mod test {
         qcow2_driver.flush().unwrap();
         qcow2_read(&mut qcow2_driver, &mut rbuf, cow_off).unwrap();
         assert!(rbuf.iter().all(|byte| *byte == 0x5a));
+
+        // A partial write on a recycled cluster after UNMAP must keep the
+        // unwritten tail reading as zero, even when host discard is disabled.
+        let no_discard_path = "/tmp/test_write_zeroes_unmap_no_discard.qcow2";
+        let no_discard_image = TestImage::new(no_discard_path, 24, cluster_bits);
+        let no_discard_conf = BlockProperty {
+            id: no_discard_path.to_string(),
+            format: DiskFormat::Qcow2,
+            iothread: None,
+            direct: true,
+            req_align: 512,
+            buf_align: 512,
+            discard: false,
+            write_zeroes: WriteZeroesState::On,
+            l2_cache_size: None,
+            refcount_cache_size: None,
+        };
+        let mut no_discard_driver = no_discard_image.create_qcow2_driver(no_discard_conf);
+        qcow2_write(&mut no_discard_driver, &wbuf, 0).unwrap();
+        no_discard_driver
+            .write_zeroes(0, cluster_size, (), true)
+            .unwrap();
+        qcow2_write(&mut no_discard_driver, &partial, 0).unwrap();
+        qcow2_read(&mut no_discard_driver, &mut rbuf, 0).unwrap();
+        assert!(rbuf[..partial.len()].iter().all(|byte| *byte == 0x33));
+        assert!(vec_is_zero(&rbuf[partial.len()..]));
     }
 
     #[test]
