@@ -272,6 +272,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
                     e
                 );
             }
+            self.sync_aio.borrow().metadata_barrier()?;
 
             self.header.nb_snapshots = new_nb_snapshots;
             res.corruptions_fixed += nb_clusters_reduced;

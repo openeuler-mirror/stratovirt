@@ -679,6 +679,7 @@ impl<T: Clone + 'static> Qcow2Driver<T> {
         self.sync_aio
             .borrow_mut()
             .write_buffer(offset_of!(QcowHeader, l1_size) as u64, &buf)?;
+        self.sync_aio.borrow().metadata_barrier()?;
         self.header.l1_size = new_l1_size as u32;
         self.header.l1_table_offset = new_l1_table_offset;
         self.table.l1_size = new_l1_size as u32;
@@ -2169,7 +2170,9 @@ impl<T: Clone + Send + Sync> BlockDriverOps<T> for Qcow2Driver<T> {
             .write_buffer(offset_of!(QcowHeader, size) as u64, &buf)?;
         self.header.size = new_size;
 
-        self.flush()
+        self.flush()?;
+        self.sync_aio.borrow().metadata_barrier()?;
+        Ok(())
     }
 
     fn get_inflight(&self) -> Arc<AtomicU64> {
