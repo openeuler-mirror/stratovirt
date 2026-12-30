@@ -342,8 +342,8 @@ impl BpfRule {
             SeccompCmpOpt::Ne => bpf_jump(BPF_JMP + BPF_JEQ + BPF_K, args_value, 1, 0),
             SeccompCmpOpt::Ge => bpf_jump(BPF_JMP + BPF_JGE + BPF_K, args_value, 0, 1),
             SeccompCmpOpt::Gt => bpf_jump(BPF_JMP + BPF_JGT + BPF_K, args_value, 0, 1),
-            SeccompCmpOpt::Le => bpf_jump(BPF_JMP + BPF_JGE + BPF_K, args_value, 1, 0),
-            SeccompCmpOpt::Lt => bpf_jump(BPF_JMP + BPF_JGT + BPF_K, args_value, 1, 0),
+            SeccompCmpOpt::Le => bpf_jump(BPF_JMP + BPF_JGT + BPF_K, args_value, 1, 0),
+            SeccompCmpOpt::Lt => bpf_jump(BPF_JMP + BPF_JGE + BPF_K, args_value, 1, 0),
         };
         inner_append.push(constraint_filter);
         inner_append.push(bpf_stmt(BPF_RET + BPF_K, SECCOMP_RET_ALLOW));
