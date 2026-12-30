@@ -10,7 +10,7 @@
 // NON-INFRINGEMENT, MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 // See the Mulan PSL v2 for more details.
 
-use std::{cell::RefCell, cmp::Ordering, mem::size_of, os::fd::AsRawFd, rc::Rc};
+use std::{cell::RefCell, cmp::Ordering, mem::size_of, rc::Rc};
 
 use anyhow::{bail, Context, Result};
 use byteorder::{BigEndian, ByteOrder};
@@ -18,6 +18,7 @@ use byteorder::{BigEndian, ByteOrder};
 use crate::qcow2::{
     bytes_to_clusters,
     cache::{CacheTable, ENTRY_SIZE_U16, ENTRY_SIZE_U64},
+    clear_host_range,
     header::QcowHeader,
     is_aligned,
     refcount::Qcow2DiscardType,
@@ -29,12 +30,7 @@ use crate::qcow2::{
     REFCOUNT_TABLE_OFFSET_MASK, REFCOUNT_TABLE_RESERVED_MASK,
 };
 use crate::{output_msg, CheckResult, FIX_ERRORS, FIX_LEAKS};
-use util::{
-    aio::{raw_write_zeroes, OpCode},
-    byte_code::ByteCode,
-    num_ops::div_round_up,
-    offset_of,
-};
+use util::{aio::OpCode, byte_code::ByteCode, num_ops::div_round_up, offset_of};
 
 pub struct Qcow2Check {
     pub res: CheckResult,
@@ -146,7 +142,7 @@ impl RefcountBlock {
         first_free_cluster: &mut usize,
         sync_aio: Rc<RefCell<SyncAioInfo>>,
     ) -> Result<u64> {
-        let cluster_size = 1 << cluster_bits;
+        let cluster_size = 1_u64 << cluster_bits;
         let mut first_update: bool = true;
         let mut cluster_idx = *first_free_cluster;
         let mut continue_clusters: usize = 0;
@@ -169,7 +165,6 @@ impl RefcountBlock {
         }
 
         let start_idx = cluster_idx - total_counts as usize;
-        let zero_buf = vec![0_u8; cluster_size];
         for i in 0..total_counts {
             let cluster_offset = (start_idx as u64 + i) << cluster_bits;
             self.set_refcount(start_idx + i as usize, 1)?;
@@ -178,17 +173,8 @@ impl RefcountBlock {
             // auto-extend i_size without committing it.
             sync_aio
                 .borrow()
-                .preallocate_file_size(cluster_offset + cluster_size as u64)?;
-            let ret = raw_write_zeroes(
-                sync_aio.borrow_mut().file.as_raw_fd(),
-                cluster_offset as usize,
-                cluster_size as u64,
-            );
-            if ret < 0 {
-                sync_aio
-                    .borrow_mut()
-                    .write_buffer(cluster_offset, &zero_buf)?;
-            }
+                .preallocate_file_size(cluster_offset + cluster_size)?;
+            clear_host_range(&sync_aio, cluster_size, cluster_offset, cluster_size)?;
         }
 
         Ok((start_idx as u64) << cluster_bits)
