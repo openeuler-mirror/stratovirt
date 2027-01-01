@@ -92,6 +92,9 @@ pub fn syscall_whitelist() -> Vec<BpfRule> {
         BpfRule::new(libc::SYS_accept4),
         BpfRule::new(libc::SYS_lseek),
         futex_rule(),
+        // Resume interrupted vCPU pause waits and yield while draining snapshot I/O.
+        BpfRule::new(libc::SYS_restart_syscall),
+        BpfRule::new(libc::SYS_sched_yield),
         BpfRule::new(libc::SYS_clone),
         BpfRule::new(libc::SYS_exit),
         BpfRule::new(libc::SYS_exit_group),
